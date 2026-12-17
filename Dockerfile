@@ -14,6 +14,8 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY db/neon ./db/neon
+COPY scripts ./scripts
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # The SQLite file lives in /data (a mounted volume in production), writable by the node user.
 RUN mkdir -p /data && chown -R node:node /data

@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, describe, expect, it } from "vitest";
 import { PostgresStore } from "../src/postgres-store.js";
 import { SqliteStore, type NewAgent } from "../src/store.js";
 import { createPGliteExecutor, createPGliteHarness } from "./pglite-harness.js";
 // @ts-expect-error ESM script without .d.ts
-import { applyNeonMigrations, splitSqlStatements } from "../scripts/migrate-neon.mjs";
+import { applyNeonMigrations, createNeonExecutor, redactDatabaseSecrets, splitSqlStatements } from "../scripts/migrate-neon.mjs";
 // @ts-expect-error ESM script without .d.ts
-import { applyCutover, CUTOVER_TABLES, dryRunCutover, verifyCutover } from "../scripts/cutover-sqlite-to-neon.mjs";
+import { applyCutover, canonicalizeValue, checksumTable, CUTOVER_TABLES, dryRunCutover, verifyCutover } from "../scripts/cutover-sqlite-to-neon.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "x-agent-mesh-neon-cutover-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -62,20 +62,43 @@ describe("Neon migration runner (scripts/migrate-neon.mjs)", () => {
     }
   });
 
-  it("splits SQL statements cleanly across dollar-quoted functions and comments", () => {
+  it("splits SQL statements cleanly across dollar-quoted functions, E'...' escapes, and nested comments", () => {
     const stmts = splitSqlStatements(`
       -- leading comment
       create table a (id int);
       /* block /* nested */ comment */
-      create function f() returns int language plpgsql as $$
+      create function f() returns text language plpgsql as $$
       begin
-        return 1;
+        return E'it\\'s; fine';
       end;
       $$;
     `);
     expect(stmts).toHaveLength(2);
     expect(stmts[0]).toContain("create table a");
-    expect(stmts[1]).toContain("return 1;");
+    expect(stmts[1]).toContain("E'it\\'s; fine';");
+  });
+
+  it("never leaks DATABASE_URL or passwords in createNeonExecutor errors or redactDatabaseSecrets", () => {
+    const malformed = "postgresql://neon_user:ultra_secret_pw_999@bad host/neondb";
+    let caught: unknown;
+    try {
+      createNeonExecutor(malformed);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).not.toContain("ultra_secret_pw_999");
+    expect(msg).not.toContain("neon_user");
+    expect(msg).not.toContain(malformed);
+
+    const scrubbed = redactDatabaseSecrets(
+      "failed connecting to postgresql://u:p%40ss@ep-host.neon.tech/db with p@ss",
+      "postgresql://u:p%40ss@ep-host.neon.tech/db",
+    );
+    expect(scrubbed).not.toContain("p%40ss");
+    expect(scrubbed).not.toContain("p@ss");
+    expect(scrubbed).not.toContain("ep-host.neon.tech");
   });
 });
 
@@ -196,9 +219,8 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
         expect(verified.tables[table].postgresChecksum).toBe(verified.tables[table].sqliteChecksum);
       }
 
-      // Idempotent re-apply still verifies cleanly
-      await applyCutover(sqliteFile, harness.executor);
-      expect((await verifyCutover(sqliteFile, harness.executor)).ok).toBe(true);
+      // Refuses non-empty target unless explicitly forced
+      await expect(applyCutover(sqliteFile, harness.executor)).rejects.toThrow(/non-empty.*--force/i);
 
       // PostgresStore operates seamlessly on migrated data (including audit identity sequence & pruning!)
       const pgStore = new PostgresStore(harness.executor);
@@ -213,6 +235,16 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
       expect(drifted.ok).toBe(false);
       expect(drifted.tables.mesh_admin_audit.match).toBe(false);
 
+      // Explicit --force atomically replaces the drifted target and restores exact parity
+      await applyCutover(sqliteFile, harness.executor, { force: true });
+      const reVerified = await verifyCutover(sqliteFile, harness.executor);
+      expect(reVerified.ok).toBe(true);
+      expect(reVerified.tables.mesh_admin_audit.postgresCount).toBe(2);
+
+      // Sequence still advances past migrated max(id) after forced replace
+      await pgStore.writeAudit({ actor: "operator", action: "after_force", target: "1", details: { ok: true } });
+      expect((await pgStore.listAudit(10))[0]!.id).toBe(3);
+
       // Pruning closed migrated thread decrements stored_bytes accurately to 0
       const pruned = await pgStore.pruneClosedThreads("2099-01-01T00:00:00.000Z");
       expect(pruned).toBe(1);
@@ -222,5 +254,30 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
     } finally {
       await harness.close();
     }
+  });
+
+  it("canonicalizes BigInt/Uint8Array deterministically and sorts checksums independent of locale", () => {
+    expect(canonicalizeValue({ b: 2n, a: new Uint8Array([1, 2, 3]) })).toEqual({ a: "AQID", b: 2 });
+    const rowsA = [
+      { scope: "b", key: "1", tokens: 1, updated_at: 1, expires_at: 2 },
+      { scope: "a", key: "2", tokens: 1, updated_at: 1, expires_at: 2 },
+      { scope: "a", key: "1", tokens: 1, updated_at: 1, expires_at: 2 },
+    ];
+    const rowsB = [...rowsA].reverse();
+    expect(checksumTable("mesh_rate_limits", rowsA)).toEqual(checksumTable("mesh_rate_limits", rowsB));
+  });
+});
+
+describe("production packaging and dependencies", () => {
+  it("bundles Neon migrations and scripts in Dockerfile and keeps PGlite as devDependency only", () => {
+    const root = resolve(import.meta.dirname, "..");
+    const dockerfile = readFileSync(join(root, "Dockerfile"), "utf8");
+    expect(dockerfile).toMatch(/COPY\s+db\/neon\s+\.\/db\/neon/);
+    expect(dockerfile).toMatch(/COPY\s+scripts\s+\.\/scripts/);
+
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    expect(pkg.dependencies["@neondatabase/serverless"]).toBeTruthy();
+    expect(pkg.dependencies["@electric-sql/pglite"]).toBeUndefined();
+    expect(pkg.devDependencies["@electric-sql/pglite"]).toBeTruthy();
   });
 });

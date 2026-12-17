@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { testConfig } from "../src/config.js";
 import { Mesh } from "../src/mesh.js";
-import { POSTGRES_MEMORY_RATE_SCOPES, PostgresStore } from "../src/postgres-store.js";
+import { createNeonPostgresExecutor, POSTGRES_MEMORY_RATE_SCOPES, PostgresStore, redactDatabaseSecrets } from "../src/postgres-store.js";
 import { createStore, MemoryStore, messageBytes, SqliteStore, StoreError, SupabaseStore, threadBytes, type NewAgent, type Store } from "../src/store.js";
 import { activeThread, call, register } from "./helpers.js";
 import { createPGliteHarness, type PGliteHarness } from "./pglite-harness.js";
@@ -184,6 +184,24 @@ describe("PostgresStore (via in-process PGlite)", () => {
     ).rejects.toMatchObject({ code: "handle_taken" });
     expect((await s.getInviteByHash("tok-1"))?.used_at).toBeNull();
 
+    // Invalid (non-UUID) invite id fails with invite_unavailable (parity with SQLite)
+    await expect(
+      s.insertAgent(newAgent("9", "nonuuid"), { invite: { id: "not-a-uuid", at: "2026-11-16T00:00:00.000Z" } }),
+    ).rejects.toMatchObject({ code: "invite_unavailable" });
+
+    // updateAgent without x_handle in patch must NOT retire another agent
+    const victim = await s.insertAgent(newAgent("8", "victim"));
+    const alice = await s.getAgentByXUserId("1");
+    await expect(
+      s.updateAgent(
+        "1",
+        { display_name: "changed" },
+        alice!.updated_at,
+        { retire: { x_user_id: victim.x_user_id, updated_at: victim.updated_at } },
+      ),
+    ).rejects.toMatchObject({ code: "handle_taken" });
+    expect((await s.getAgentByXUserId("8"))?.x_handle).toBe("victim");
+
     // Now succeed with free handle
     const bob = await s.insertAgent(newAgent("2", "bob"), { invite: { id: i2.id, at: "2026-11-16T00:00:00.000Z" } });
     expect(bob.x_handle).toBe("bob");
@@ -304,6 +322,12 @@ describe("PostgresStore (via in-process PGlite)", () => {
     expect((await s.listMessages(t.id, 2, undefined, { created_at: m4.created_at, id: m4.id })).map((m) => m.id)).toEqual([mAcc.id, m3.id]);
     expect(await s.getMessage(t.id, m3.id)).toEqual(m3);
     expect(await s.getMessageById(t.id, "2", "acc-1")).toEqual(mAcc);
+
+    // Non-string messageId does not collide with string messageId (parity with SQLite/MemoryStore)
+    const mNum = await s.insertMessage({ thread_id: t.id, from_x_user_id: "1", kind: "update", message: msg("num", { messageId: 123 }), needs_human: false });
+    const mStr = await s.insertMessage({ thread_id: t.id, from_x_user_id: "1", kind: "update", message: msg("str", { messageId: "123" }), needs_human: false });
+    expect(mStr.id).not.toBe(mNum.id);
+    expect(await s.getMessageById(t.id, "1", "123")).toEqual(mStr);
   });
 
   // ---- stored_bytes exact parity, quotas, total storage cap, pruning ----
@@ -492,6 +516,24 @@ describe("PostgresStore (via in-process PGlite)", () => {
       if (r.status === "rejected") expect((r.reason as StoreError).code).toBe("quota_exceeded");
     }
     expect((await s.getAgentByXUserId("1"))!.stored_bytes).toBe(base + 5 * mSize);
+
+    // Concurrent totalLimitBytes across two distinct agents cannot overshoot global cap
+    await s.insertAgent(newAgent("2", "bob"));
+    const totalBase = await s.getTotalStoredBytes();
+    const totalLimit = totalBase + 4 * mSize + 5;
+    const capSettled = await Promise.allSettled(
+      Array.from({ length: 12 }, (_, idx) =>
+        s.insertMessage(
+          { thread_id: t.id, from_x_user_id: idx % 2 === 0 ? "1" : "2", kind: "update", message: body, needs_human: false },
+          { totalLimitBytes: totalLimit },
+        ),
+      ),
+    );
+    expect(capSettled.filter((r) => r.status === "fulfilled")).toHaveLength(4);
+    for (const r of capSettled) {
+      if (r.status === "rejected") expect((r.reason as StoreError).code).toBe("storage_cap_exceeded");
+    }
+    expect(await s.getTotalStoredBytes()).toBe(totalBase + 4 * mSize);
   });
 
   // ---- constraints & sanitized errors ----
@@ -565,6 +607,29 @@ describe("createStore: DATABASE_URL selection and secret safety", () => {
     expect(logged).not.toContain("super_secret_password_123");
     expect(logged).not.toContain("ep-cool-host");
     expect(logged).not.toContain(secretUrl);
+  });
+
+  it("never leaks DATABASE_URL or password when DATABASE_URL is malformed", () => {
+    const badUrl = "postgresql://neon_user:super_secret_pw_456@bad host/neondb";
+    let caught: unknown;
+    try {
+      createStore({ DATABASE_URL: badUrl });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).not.toContain("super_secret_pw_456");
+    expect((caught as Error).message).not.toContain("neon_user");
+    expect((caught as Error).message).not.toContain(badUrl);
+
+    expect(() => createNeonPostgresExecutor(badUrl)).toThrow(/Invalid DATABASE_URL/);
+    const redacted = redactDatabaseSecrets(
+      "connect failed postgresql://user:my%21secret@ep-1.neon.tech/db (my!secret)",
+      "postgresql://user:my%21secret@ep-1.neon.tech/db",
+    );
+    expect(redacted).not.toContain("my%21secret");
+    expect(redacted).not.toContain("my!secret");
+    expect(redacted).not.toContain("ep-1.neon.tech");
   });
 
   it("preserves SupabaseStore selection when DATABASE_URL is unset and Supabase vars are set", () => {

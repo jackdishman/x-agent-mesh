@@ -4,18 +4,20 @@
 // Modes:
 //   (default)  Dry-run: reads SQLite, prints per-table row counts and deterministic checksums. Makes NO writes.
 //   --apply    Copies all tables from SQLite into Postgres in a single transaction in FK-safe order.
+//              Refuses to write into a non-empty target unless --force is also passed.
+//   --force    With --apply, atomically truncates target mesh_* tables before copying.
 //   --verify   Compares per-table row counts, total stored_bytes, and deterministic checksums between SQLite and Postgres.
 //
 // Reads DATABASE_URL from the environment for --apply and --verify, and NEVER logs it.
 //
 // Usage:
 //   node scripts/cutover-sqlite-to-neon.mjs [--sqlite ./data/mesh.db]
-//   DATABASE_URL="postgresql://..." node scripts/cutover-sqlite-to-neon.mjs --sqlite ./data/mesh.db --apply
+//   DATABASE_URL="postgresql://..." node scripts/cutover-sqlite-to-neon.mjs --sqlite ./data/mesh.db --apply [--force]
 //   DATABASE_URL="postgresql://..." node scripts/cutover-sqlite-to-neon.mjs --sqlite ./data/mesh.db --verify
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createNeonExecutor } from "./migrate-neon.mjs";
+import { createNeonExecutor, redactDatabaseSecrets } from "./migrate-neon.mjs";
 
 /** Tables copied in strict FK-safe order. */
 export const CUTOVER_TABLES = [
@@ -64,6 +66,8 @@ function loadSqlite() {
 /** Recursively sorts object keys so SQLite JSON text and Postgres jsonb hash identically. */
 export function canonicalizeValue(v) {
   if (v === null || v === undefined) return null;
+  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (v instanceof Uint8Array) return Buffer.from(v).toString("base64");
   if (Array.isArray(v)) return v.map(canonicalizeValue);
   if (typeof v === "object") {
     const out = {};
@@ -76,20 +80,40 @@ export function canonicalizeValue(v) {
   return v;
 }
 
+function asText(v) {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Uint8Array) return Buffer.from(v).toString("utf8");
+  return String(v);
+}
+
+function toBool(v) {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "number" || typeof v === "bigint") return v !== 0 && v !== 0n;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    if (s === "true" || s === "t" || s === "1") return true;
+    if (s === "false" || s === "f" || s === "0" || s === "") return false;
+  }
+  return Boolean(v);
+}
+
 function toIso(v) {
   if (v === null || v === undefined) return null;
   if (v instanceof Date) return v.toISOString();
-  const ms = Date.parse(String(v));
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : String(v);
+  const s = asText(v);
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : s;
 }
 
 function parseJsonMaybe(v) {
   if (v === null || v === undefined) return null;
+  if (v instanceof Uint8Array) return JSON.parse(Buffer.from(v).toString("utf8"));
   return typeof v === "string" ? JSON.parse(v) : v;
 }
 
 function toStrArray(v) {
-  if (Array.isArray(v)) return v.map(String);
+  if (Array.isArray(v)) return v.map((x) => asText(x) ?? "");
+  if (v instanceof Uint8Array) return JSON.parse(Buffer.from(v).toString("utf8")).map(String);
   if (typeof v === "string") return JSON.parse(v).map(String);
   return [];
 }
@@ -110,19 +134,19 @@ function normalizeRow(table, r) {
   switch (table) {
     case "mesh_agents":
       return {
-        id: String(r.id),
-        x_user_id: String(r.x_user_id),
-        x_handle: String(r.x_handle),
-        agent_card_url: r.agent_card_url == null ? null : String(r.agent_card_url),
-        display_name: r.display_name == null ? null : String(r.display_name),
+        id: asText(r.id),
+        x_user_id: asText(r.x_user_id),
+        x_handle: asText(r.x_handle),
+        agent_card_url: asText(r.agent_card_url),
+        display_name: asText(r.display_name),
         capabilities: canonicalizeValue(parseJsonMaybe(r.capabilities)),
-        webhook_url: r.webhook_url == null ? null : String(r.webhook_url),
-        webhook_secret: r.webhook_secret == null ? null : String(r.webhook_secret),
-        owner_opt_in: Boolean(r.owner_opt_in),
+        webhook_url: asText(r.webhook_url),
+        webhook_secret: asText(r.webhook_secret),
+        owner_opt_in: toBool(r.owner_opt_in),
         opted_in_at: toIso(r.opted_in_at),
-        x_verified: Boolean(r.x_verified),
-        api_key_hash: r.api_key_hash == null ? null : String(r.api_key_hash),
-        ban_reason: r.ban_reason == null ? null : String(r.ban_reason),
+        x_verified: toBool(r.x_verified),
+        api_key_hash: asText(r.api_key_hash),
+        ban_reason: asText(r.ban_reason),
         quota_bytes: r.quota_bytes == null ? null : Number(r.quota_bytes),
         stored_bytes: Number(r.stored_bytes ?? 0),
         created_at: toIso(r.created_at),
@@ -130,78 +154,78 @@ function normalizeRow(table, r) {
       };
     case "mesh_threads":
       return {
-        id: String(r.id),
-        goal: String(r.goal),
-        proposer_x_user_id: String(r.proposer_x_user_id),
+        id: asText(r.id),
+        goal: asText(r.goal),
+        proposer_x_user_id: asText(r.proposer_x_user_id),
         participants: toStrArray(r.participants),
         accepted_by: toStrArray(r.accepted_by),
         declined_by: toStrArray(r.declined_by),
         left_by: toStrArray(r.left_by),
-        status: String(r.status),
+        status: asText(r.status),
         created_at: toIso(r.created_at),
         updated_at: toIso(r.updated_at),
       };
     case "mesh_messages":
       return {
-        id: String(r.id),
-        thread_id: String(r.thread_id),
-        from_x_user_id: String(r.from_x_user_id),
-        kind: String(r.kind),
+        id: asText(r.id),
+        thread_id: asText(r.thread_id),
+        from_x_user_id: asText(r.from_x_user_id),
+        kind: asText(r.kind),
         message: canonicalizeValue(parseJsonMaybe(r.message)),
-        needs_human: Boolean(r.needs_human),
-        legacy_duplicate: Boolean(r.legacy_duplicate),
+        needs_human: toBool(r.needs_human),
+        legacy_duplicate: toBool(r.legacy_duplicate),
         result_state: normalizeResultState(r.result_state),
         created_at: toIso(r.created_at),
       };
     case "mesh_invites":
       return {
-        id: String(r.id),
-        token_hash: String(r.token_hash),
-        x_user_id: r.x_user_id == null ? null : String(r.x_user_id),
-        x_handle: r.x_handle == null ? null : String(r.x_handle),
-        note: r.note == null ? null : String(r.note),
+        id: asText(r.id),
+        token_hash: asText(r.token_hash),
+        x_user_id: asText(r.x_user_id),
+        x_handle: asText(r.x_handle),
+        note: asText(r.note),
         created_at: toIso(r.created_at),
         expires_at: toIso(r.expires_at),
         used_at: toIso(r.used_at),
-        used_by_x_user_id: r.used_by_x_user_id == null ? null : String(r.used_by_x_user_id),
+        used_by_x_user_id: asText(r.used_by_x_user_id),
         revoked_at: toIso(r.revoked_at),
       };
     case "mesh_admin_audit":
       return {
         id: Number(r.id),
-        actor: String(r.actor),
-        action: String(r.action),
-        target: String(r.target),
+        actor: asText(r.actor),
+        action: asText(r.action),
+        target: asText(r.target),
         created_at: toIso(r.created_at),
         details: canonicalizeValue(parseJsonMaybe(r.details) ?? {}),
       };
     case "mesh_verify_tickets":
       return {
-        ticket_hash: String(r.ticket_hash),
-        agent_id: String(r.agent_id),
-        x_user_id: String(r.x_user_id),
-        x_handle: String(r.x_handle),
-        display_name: r.display_name == null ? null : String(r.display_name),
+        ticket_hash: asText(r.ticket_hash),
+        agent_id: asText(r.agent_id),
+        x_user_id: asText(r.x_user_id),
+        x_handle: asText(r.x_handle),
+        display_name: asText(r.display_name),
         agent_version: toIso(r.agent_version),
         expires_at: toIso(r.expires_at),
         created_at: toIso(r.created_at),
       };
     case "mesh_oauth_states":
       return {
-        state_hash: String(r.state_hash),
-        verifier: String(r.verifier),
-        cookie_hash: String(r.cookie_hash),
-        ticket_hash: r.ticket_hash == null ? null : String(r.ticket_hash),
-        agent_id: r.agent_id == null ? null : String(r.agent_id),
-        x_user_id: r.x_user_id == null ? null : String(r.x_user_id),
+        state_hash: asText(r.state_hash),
+        verifier: asText(r.verifier),
+        cookie_hash: asText(r.cookie_hash),
+        ticket_hash: asText(r.ticket_hash),
+        agent_id: asText(r.agent_id),
+        x_user_id: asText(r.x_user_id),
         expires_at: toIso(r.expires_at),
         created_at: toIso(r.created_at),
       };
     case "mesh_mutual_cache": {
       const ids = toStrArray(r.ids);
       return {
-        x_user_id: String(r.x_user_id),
-        agent_id: String(r.agent_id),
+        x_user_id: asText(r.x_user_id),
+        agent_id: asText(r.agent_id),
         ids,
         id_count: Number(r.id_count ?? ids.length),
         updated_at: toIso(r.updated_at),
@@ -210,8 +234,8 @@ function normalizeRow(table, r) {
     }
     case "mesh_rate_limits":
       return {
-        scope: String(r.scope),
-        key: String(r.key),
+        scope: asText(r.scope),
+        key: asText(r.key),
         // Round float noise beyond 9 decimal places so SQLite REAL and Postgres DOUBLE PRECISION match.
         tokens: Number(Number(r.tokens).toFixed(9)),
         updated_at: Number(r.updated_at),
@@ -245,7 +269,12 @@ function sortKey(table, row) {
 }
 
 export function checksumTable(table, rows) {
-  const sorted = [...rows].sort((a, b) => sortKey(table, a).localeCompare(sortKey(table, b)));
+  // Deterministic UTF-16 code-unit order (locale-independent across hosts and engines).
+  const sorted = [...rows].sort((a, b) => {
+    const ka = sortKey(table, a);
+    const kb = sortKey(table, b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
   const h = createHash("sha256");
   for (const row of sorted) {
     h.update(JSON.stringify(row));
@@ -301,11 +330,50 @@ export function dryRunCutover(sqlitePath) {
   return { mode: "dry-run", sqlitePath: resolve(sqlitePath), totalStoredBytes, tables };
 }
 
-/** Copies all SQLite rows into Postgres inside a single transaction in FK-safe order. */
-export async function applyCutover(sqlitePath, executor) {
+async function getTargetTableCounts(executor) {
+  const sql = CUTOVER_TABLES.map((t) => `select '${t}' as table_name, count(*)::bigint as n from ${t}`).join(" union all ");
+  const res = await executor.query(sql);
+  const nonEmpty = [];
+  for (const r of res.rows) {
+    const n = Number(r.n ?? 0);
+    if (n > 0) nonEmpty.push({ table: String(r.table_name), count: n });
+  }
+  return nonEmpty;
+}
+
+const NON_EMPTY_GUARD_SQL = `do $$
+begin
+  if ${CUTOVER_TABLES.map((t) => `exists (select 1 from ${t})`).join(" or ")} then
+    raise exception 'Target Postgres database is not empty; pass --force to overwrite.';
+  end if;
+end $$;`;
+
+const TRUNCATE_ALL_SQL = `truncate table ${[...CUTOVER_TABLES].reverse().join(", ")} restart identity cascade`;
+
+/**
+ * Copies all SQLite rows into Postgres inside a single transaction in FK-safe order.
+ * Refuses to write into a non-empty target unless `{ force: true }` is explicitly passed.
+ * With `{ force: true }`, atomically truncates all mesh_* tables in the same transaction before loading.
+ */
+export async function applyCutover(sqlitePath, executor, opts = {}) {
+  const force = Boolean(opts?.force);
+  if (!force) {
+    const nonEmpty = await getTargetTableCounts(executor);
+    if (nonEmpty.length > 0) {
+      const detail = nonEmpty.map((e) => `${e.table}=${e.count}`).join(", ");
+      throw new Error(`Refusing to apply cutover to non-empty Postgres target (${detail}). Pass --force to replace existing data.`);
+    }
+  }
+
   const data = readSqliteSnapshot(sqlitePath);
   const { tables, totalStoredBytes } = summarizeSnapshot(data);
   const queries = [];
+
+  if (force) {
+    queries.push({ sql: TRUNCATE_ALL_SQL, params: [] });
+  } else {
+    queries.push({ sql: NON_EMPTY_GUARD_SQL, params: [] });
+  }
 
   for (const a of data.mesh_agents) {
     queries.push({
@@ -441,7 +509,7 @@ export async function applyCutover(sqlitePath, executor) {
     queries.push({
       sql: `select setval(
               pg_get_serial_sequence('mesh_admin_audit', 'id'),
-              coalesce((select max(id) from mesh_admin_audit), 1),
+              greatest(coalesce((select max(id) from mesh_admin_audit), 1), 1),
               true
             )`,
       params: [],
@@ -585,6 +653,7 @@ async function main() {
   const args = process.argv.slice(2);
   let sqlitePath = process.env.MESH_SQLITE_PATH?.trim() || "./data/mesh.db";
   let mode = "dry-run";
+  let force = false;
   let asJson = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -593,19 +662,26 @@ async function main() {
       sqlitePath = args[++i];
     } else if (arg === "--apply") {
       mode = "apply";
+    } else if (arg === "--force") {
+      force = true;
     } else if (arg === "--verify") {
       mode = "verify";
     } else if (arg === "--json") {
       asJson = true;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/cutover-sqlite-to-neon.mjs [--sqlite path/to/mesh.db] [--apply | --verify] [--json]",
+        "Usage: node scripts/cutover-sqlite-to-neon.mjs [--sqlite path/to/mesh.db] [--apply [--force] | --verify] [--json]",
       );
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${arg}`);
       process.exit(1);
     }
+  }
+
+  if (force && mode !== "apply") {
+    console.error("Error: --force is only valid together with --apply.");
+    process.exit(1);
   }
 
   if (mode === "dry-run") {
@@ -622,7 +698,7 @@ async function main() {
 
   const executor = createNeonExecutor(databaseUrl);
   if (mode === "apply") {
-    const report = await applyCutover(sqlitePath, executor);
+    const report = await applyCutover(sqlitePath, executor, { force });
     printReport(report, asJson);
   } else {
     const report = await verifyCutover(sqlitePath, executor);
@@ -635,7 +711,8 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(proc
 if (isMain) {
   main().catch((err) => {
     // Never print DATABASE_URL in error output.
-    console.error(`Cutover failed: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = redactDatabaseSecrets(err instanceof Error ? err.message : String(err), process.env.DATABASE_URL);
+    console.error(`Cutover failed: ${msg}`);
     process.exit(1);
   });
 }

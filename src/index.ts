@@ -32,10 +32,12 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
         } catch {
           /* ignore */
         }
+        process.exit(0);
       } else if (mesh.store instanceof PostgresStore) {
-        void mesh.store.close().catch(() => {});
+        void mesh.store.close().catch(() => {}).finally(() => process.exit(0));
+      } else {
+        process.exit(0);
       }
-      process.exit(0);
     });
     setTimeout(() => process.exit(0), 3000).unref();
   });

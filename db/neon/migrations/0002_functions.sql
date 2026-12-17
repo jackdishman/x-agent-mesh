@@ -26,13 +26,22 @@ declare
   target text := p_agent->>'x_user_id';
   retiring text := p_guard->'retire'->>'x_user_id';
   retiring_at timestamptz := (p_guard->'retire'->>'updated_at')::timestamptz;
-  invitation uuid := (p_guard->'invite'->>'id')::uuid;
+  invitation_text text := p_guard->'invite'->>'id';
+  invitation uuid;
   invite_at timestamptz := coalesce((p_guard->'invite'->>'at')::timestamptz, date_trunc('milliseconds', clock_timestamp()));
+  effective_handle text;
   a mesh_agents;
   t mesh_threads;
   remaining text[];
   stamp timestamptz;
 begin
+  if invitation_text is not null then
+    if invitation_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('error', 'invite_unavailable');
+    end if;
+    invitation := invitation_text::uuid;
+  end if;
+
   perform 1 from mesh_agents where x_user_id in (target, retiring) order by x_user_id for update;
   select * into a from mesh_agents where x_user_id = target;
 
@@ -60,6 +69,12 @@ begin
   end if;
 
   -- Check handle uniqueness and optional retirement when setting/changing handle.
+  if retiring is not null and not (p_agent ? 'x_handle') then
+    return jsonb_build_object('error', 'handle_taken');
+  end if;
+
+  effective_handle := case when p_agent ? 'x_handle' then p_agent->>'x_handle' else a.x_handle end;
+
   if p_agent ? 'x_handle' then
     if retiring is not null then
       if not exists (
@@ -96,7 +111,7 @@ begin
        and revoked_at is null
        and expires_at > invite_at
        and (x_user_id is null or x_user_id = target)
-       and (x_handle is null or lower(x_handle) = lower(p_agent->>'x_handle'));
+       and (x_handle is null or lower(x_handle) = lower(effective_handle));
     if not found then
       return jsonb_build_object('error', 'invite_unavailable');
     end if;
@@ -322,7 +337,7 @@ declare
   tid uuid := (p_message->>'thread_id')::uuid;
   sender text := p_message->>'from_x_user_id';
   body jsonb := p_message->'message';
-  msg_id text := body->>'messageId';
+  msg_id text := case when jsonb_typeof(body->'messageId') = 'string' then body->>'messageId' else null end;
   has_transition boolean := p_expected is not null;
   used bigint;
   total_used bigint;
@@ -347,6 +362,7 @@ begin
     select * into m from mesh_messages
      where thread_id = tid
        and from_x_user_id = sender
+       and jsonb_typeof(message->'messageId') = 'string'
        and message->>'messageId' = msg_id
        and not legacy_duplicate;
     if found then
@@ -359,7 +375,7 @@ begin
       select 1
         from jsonb_each_text(p_versions) v
         left join mesh_agents a on a.x_user_id = v.key
-       where a.updated_at is distinct from v.value::timestamptz
+       where a.id is null or a.updated_at is distinct from v.value::timestamptz
     ) then
       return jsonb_build_object('stale_agent', true);
     end if;
@@ -554,6 +570,8 @@ end;
 $$;
 
 -- Atomic pruning of closed threads with exact stored_bytes decrements.
+-- Locks affected mesh_agents (in x_user_id order) before mesh_threads (in id order) to match
+-- mesh_register/mesh_insert_message lock ordering and prevent deadlocks.
 create or replace function mesh_prune_closed_threads(p_before timestamptz)
 returns integer
 language plpgsql
@@ -561,12 +579,29 @@ as $$
 declare
   v_deleted integer := 0;
 begin
+  perform 1 from mesh_agents
+   where x_user_id in (
+     select t.proposer_x_user_id
+       from mesh_threads t
+      where t.status in ('completed', 'declined', 'canceled')
+        and t.updated_at <= p_before
+     union
+     select m.from_x_user_id
+       from mesh_messages m
+       join mesh_threads t on t.id = m.thread_id
+      where t.status in ('completed', 'declined', 'canceled')
+        and t.updated_at <= p_before
+   )
+   order by x_user_id
+   for update;
+
   with doomed as (
     select id, proposer_x_user_id,
            coalesce(byte_size, octet_length(goal) + octet_length(array_to_json(participants)::text) + 256) as b
       from mesh_threads
      where status in ('completed', 'declined', 'canceled')
        and updated_at <= p_before
+     order by id
      for update
   ),
   msg_bytes as (

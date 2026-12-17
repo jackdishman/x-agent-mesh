@@ -281,6 +281,7 @@ DATABASE_URL="postgresql://..." npm run db:migrate:neon
 npm run db:cutover:neon -- --sqlite /data/mesh.db
 
 # 2. Apply: copies all tables into Postgres in a single transaction in FK-safe order
+#    (refuses a non-empty target unless --force is explicitly passed)
 DATABASE_URL="postgresql://..." npm run db:cutover:neon -- --sqlite /data/mesh.db --apply
 
 # 3. Verify: compares per-table row counts, total stored_bytes, and deterministic checksums

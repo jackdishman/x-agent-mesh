@@ -59,7 +59,7 @@ create index if not exists mesh_messages_thread_idx on mesh_messages (thread_id,
 create index if not exists mesh_messages_thread_created_id_idx on mesh_messages (thread_id, created_at desc, id desc);
 create unique index if not exists mesh_messages_id_uniq
   on mesh_messages (thread_id, from_x_user_id, (message->>'messageId'))
-  where not legacy_duplicate;
+  where not legacy_duplicate and jsonb_typeof(message->'messageId') = 'string';
 
 create table if not exists mesh_invites (
   id uuid primary key default gen_random_uuid(),

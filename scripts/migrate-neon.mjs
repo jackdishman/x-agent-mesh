@@ -15,9 +15,30 @@ import { neon } from "@neondatabase/serverless";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MIGRATIONS_DIR = resolve(__dirname, "..", "db", "neon", "migrations");
 
+/** Scrubs connection strings, passwords, and Postgres URIs from error text before logging. */
+export function redactDatabaseSecrets(text, databaseUrl) {
+  let out = String(text ?? "");
+  if (databaseUrl) {
+    const trimmed = String(databaseUrl).trim();
+    if (trimmed) out = out.split(trimmed).join("[REDACTED]");
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.password) {
+        out = out.split(parsed.password).join("[REDACTED]");
+        const decoded = decodeURIComponent(parsed.password);
+        if (decoded) out = out.split(decoded).join("[REDACTED]");
+      }
+    } catch {
+      /* ignore unparseable URL; regex fallback below still redacts */
+    }
+  }
+  return out.replace(/postgres(?:ql)?:\/\/[^\s'")]+/gi, "[REDACTED]");
+}
+
 /**
  * Splits a Postgres SQL script into individual top-level statements, respecting
- * single/double quotes, dollar-quoted blocks ($tag$...$tag$), and SQL comments.
+ * single/double quotes (including E'...' escapes), dollar-quoted blocks ($tag$...$tag$),
+ * and SQL comments.
  */
 export function splitSqlStatements(sql) {
   const statements = [];
@@ -61,10 +82,17 @@ export function splitSqlStatements(sql) {
       continue;
     }
 
-    // Single-quoted string literal
+    // Single-quoted string literal (supporting both '' and E'...' backslash escapes)
     if (ch === "'") {
+      const prev = i > 0 ? sql[i - 1] : "";
+      const prevPrev = i > 1 ? sql[i - 2] : "";
+      const isEscapeString = (prev === "E" || prev === "e") && !/[A-Za-z0-9_$]/.test(prevPrev);
       let j = i + 1;
       while (j < n) {
+        if (isEscapeString && sql[j] === "\\" && j + 1 < n) {
+          j += 2;
+          continue;
+        }
         if (sql[j] === "'") {
           if (sql[j + 1] === "'") {
             j += 2;
@@ -142,27 +170,69 @@ function stripLeadingComments(sql) {
       continue;
     }
     if (s.startsWith("/*")) {
-      const end = s.indexOf("*/", 2);
-      if (end === -1) return "";
-      s = s.slice(end + 2);
+      let depth = 1;
+      let j = 2;
+      while (j < s.length && depth > 0) {
+        if (s[j] === "/" && s[j + 1] === "*") {
+          depth++;
+          j += 2;
+        } else if (s[j] === "*" && s[j + 1] === "/") {
+          depth--;
+          j += 2;
+        } else {
+          j++;
+        }
+      }
+      if (depth > 0) return "";
+      s = s.slice(j);
       continue;
     }
     return s;
   }
 }
 
+function assertValidPostgresUrl(databaseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
+  if ((parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") || !parsed.hostname) {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
+}
+
 export function createNeonExecutor(databaseUrl) {
-  const sql = neon(databaseUrl, { fullResults: true });
+  assertValidPostgresUrl(databaseUrl);
+  let sql;
+  try {
+    sql = neon(databaseUrl, { fullResults: true });
+  } catch {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
   return {
     async query(text, params = []) {
-      const res = await sql.query(text, params);
-      return { rows: res.rows ?? [], rowCount: res.rowCount ?? (res.rows?.length ?? 0) };
+      try {
+        const res = await sql.query(text, params);
+        return { rows: res.rows ?? [], rowCount: res.rowCount ?? (res.rows?.length ?? 0) };
+      } catch (err) {
+        const safe = new Error(redactDatabaseSecrets(err instanceof Error ? err.message : String(err), databaseUrl));
+        if (err && typeof err === "object" && typeof err.code === "string") safe.code = err.code;
+        throw safe;
+      }
     },
     async transaction(queries) {
-      const results = await sql.transaction(
-        queries.map((q) => sql.query(q.sql, q.params ?? [])),
-      );
-      return results.map((res) => ({ rows: res.rows ?? [], rowCount: res.rowCount ?? (res.rows?.length ?? 0) }));
+      try {
+        const results = await sql.transaction(
+          queries.map((q) => sql.query(q.sql, q.params ?? [])),
+        );
+        return results.map((res) => ({ rows: res.rows ?? [], rowCount: res.rowCount ?? (res.rows?.length ?? 0) }));
+      } catch (err) {
+        const safe = new Error(redactDatabaseSecrets(err instanceof Error ? err.message : String(err), databaseUrl));
+        if (err && typeof err === "object" && typeof err.code === "string") safe.code = err.code;
+        throw safe;
+      }
     },
   };
 }
@@ -246,7 +316,8 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(proc
 if (isMain) {
   main().catch((err) => {
     // Never print DATABASE_URL or full connection strings in error output.
-    console.error(`Migration failed: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = redactDatabaseSecrets(err instanceof Error ? err.message : String(err), process.env.DATABASE_URL);
+    console.error(`Migration failed: ${msg}`);
     process.exit(1);
   });
 }

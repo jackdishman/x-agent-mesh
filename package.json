@@ -6,12 +6,8 @@
   "type": "module",
   "license": "MIT",
   "author": "Jack Dishman",
-  "engines": {
-    "node": ">=22.5"
-  },
-  "bin": {
-    "x-agent-mesh-stdio": "dist/stdio.js"
-  },
+  "engines": { "node": ">=22.5" },
+  "bin": { "x-agent-mesh-stdio": "dist/stdio.js" },
   "scripts": {
     "build": "tsc",
     "db:cutover:neon": "node scripts/cutover-sqlite-to-neon.mjs",

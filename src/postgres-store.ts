@@ -80,19 +80,78 @@ export const POSTGRES_MEMORY_RATE_SCOPES: ReadonlySet<string> = new Set([
   "invite_page",
 ]);
 
+/** Scrubs connection strings, passwords, and Postgres URIs from error text before surfacing or logging. */
+export function redactDatabaseSecrets(text: string, connectionString?: string): string {
+  let out = text;
+  if (connectionString) {
+    const trimmed = connectionString.trim();
+    if (trimmed) out = out.split(trimmed).join("[REDACTED]");
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.password) {
+        out = out.split(parsed.password).join("[REDACTED]");
+        const decoded = decodeURIComponent(parsed.password);
+        if (decoded) out = out.split(decoded).join("[REDACTED]");
+      }
+    } catch {
+      /* ignore unparseable URL; regex fallback below still redacts */
+    }
+  }
+  return out.replace(/postgres(?:ql)?:\/\/[^\s'")]+/gi, "[REDACTED]");
+}
+
+function sanitizeNeonError(err: unknown, connectionString: string): Error {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeMessage = redactDatabaseSecrets(rawMessage, connectionString);
+  const out = new Error(safeMessage) as Error & { code?: unknown; constraint?: unknown; detail?: unknown };
+  if (err && typeof err === "object") {
+    const src = err as { code?: unknown; constraint?: unknown; detail?: unknown };
+    if (typeof src.code === "string") out.code = src.code;
+    if (typeof src.constraint === "string") out.constraint = src.constraint;
+    if (typeof src.detail === "string") out.detail = redactDatabaseSecrets(src.detail, connectionString);
+  }
+  return out;
+}
+
+function assertValidPostgresUrl(connectionString: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
+  if ((parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") || !parsed.hostname) {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
+}
+
 export function createNeonPostgresExecutor(connectionString: string): PostgresExecutor {
-  const sql = neon(connectionString, { fullResults: true });
+  assertValidPostgresUrl(connectionString);
+  let sql: ReturnType<typeof neon<false, true>>;
+  try {
+    sql = neon(connectionString, { fullResults: true });
+  } catch {
+    throw new Error("Invalid DATABASE_URL: expected a valid postgres:// or postgresql:// connection string.");
+  }
   return {
     async query(text: string, params: unknown[] = []): Promise<PostgresQueryResult> {
-      const res = await sql.query(text, params);
-      return { rows: (res.rows ?? []) as Record<string, unknown>[], rowCount: res.rowCount ?? (res.rows?.length ?? 0) };
+      try {
+        const res = await sql.query(text, params);
+        return { rows: (res.rows ?? []) as Record<string, unknown>[], rowCount: res.rowCount ?? (res.rows?.length ?? 0) };
+      } catch (err) {
+        throw sanitizeNeonError(err, connectionString);
+      }
     },
     async transaction(queries: Array<{ sql: string; params?: unknown[] }>): Promise<PostgresQueryResult[]> {
-      const results = await sql.transaction(queries.map((q) => sql.query(q.sql, q.params ?? [])));
-      return results.map((res) => ({
-        rows: (res.rows ?? []) as Record<string, unknown>[],
-        rowCount: res.rowCount ?? (res.rows?.length ?? 0),
-      }));
+      try {
+        const results = await sql.transaction(queries.map((q) => sql.query(q.sql, q.params ?? [])));
+        return results.map((res) => ({
+          rows: (res.rows ?? []) as Record<string, unknown>[],
+          rowCount: res.rowCount ?? (res.rows?.length ?? 0),
+        }));
+      } catch (err) {
+        throw sanitizeNeonError(err, connectionString);
+      }
     },
   };
 }
@@ -212,6 +271,9 @@ export class PostgresStore implements Store {
     registration?: RegistrationOptions,
     expected?: string,
   ): Promise<Agent | null> {
+    if (registration?.invite && !UUID_RE.test(registration.invite.id)) {
+      throw inviteUnavailable();
+    }
     const res = await this.query(
       "select mesh_register($1, $2::jsonb, $3::jsonb, $4::timestamptz) as result",
       [mode, JSON.stringify(payload), registration ? JSON.stringify(registration) : null, expected ?? null],
@@ -357,6 +419,7 @@ export class PostgresStore implements Store {
       `select * from mesh_messages
         where thread_id = $1::uuid
           and from_x_user_id = $2
+          and jsonb_typeof(message->'messageId') = 'string'
           and message->>'messageId' = $3
           and not legacy_duplicate`,
       [threadId, sender, messageId],
@@ -659,6 +722,17 @@ export class PostgresStore implements Store {
 
 const text = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 
+function toBool(v: unknown): boolean {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "number" || typeof v === "bigint") return v !== 0 && v !== 0n;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    if (s === "true" || s === "t" || s === "1") return true;
+    if (s === "false" || s === "f" || s === "0" || s === "") return false;
+  }
+  return Boolean(v);
+}
+
 function toIso(v: unknown): string {
   if (v instanceof Date) return v.toISOString();
   if (typeof v === "string") {
@@ -708,9 +782,9 @@ function agent(r: Row | undefined): Agent | null {
     capabilities,
     webhook_url: text(r.webhook_url),
     webhook_secret: text(r.webhook_secret),
-    owner_opt_in: Boolean(r.owner_opt_in),
+    owner_opt_in: toBool(r.owner_opt_in),
     opted_in_at: toIsoOrNull(r.opted_in_at),
-    x_verified: Boolean(r.x_verified),
+    x_verified: toBool(r.x_verified),
     api_key_hash: text(r.api_key_hash),
     ban_reason: text(r.ban_reason),
     quota_bytes: r.quota_bytes === null || r.quota_bytes === undefined ? null : Number(r.quota_bytes),
@@ -766,7 +840,7 @@ function message(r: Row | undefined): StoredMessage | null {
     from_x_user_id: String(r.from_x_user_id),
     kind: r.kind as StoredMessage["kind"],
     message: parseJson<Record<string, unknown>>(r.message),
-    needs_human: Boolean(r.needs_human),
+    needs_human: toBool(r.needs_human),
     ...(resultState ? { result_state: resultState } : {}),
     created_at: toIso(r.created_at),
   };

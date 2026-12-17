@@ -64,6 +64,7 @@ export async function createPGliteHarness(opts?: PostgresStoreOptions): Promise<
           mesh_rate_limits
          restart identity cascade`,
       );
+      await store.pruneRateLimits(Number.MAX_SAFE_INTEGER);
     },
     async close() {
       await store.close();
