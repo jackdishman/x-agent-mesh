@@ -1080,7 +1080,8 @@ export class SupabaseStore implements Store {
     check(await this.db.from("mesh_live_mutuals").delete().or(`user_a.eq.${xUserId},user_b.eq.${xUserId}`));
   }
   async pruneLiveMutuals(beforeIso: string) {
-    return many<{ user_a: string }>(await this.db.from("mesh_live_mutuals").delete().lte("expires_at", beforeIso).select("user_a")).length;
+    const safeBefore = safeFilterIso(beforeIso);
+    return many<{ user_a: string }>(await this.db.from("mesh_live_mutuals").delete().lte("expires_at", safeBefore).select("user_a")).length;
   }
 
   async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {

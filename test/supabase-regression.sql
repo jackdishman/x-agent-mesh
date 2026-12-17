@@ -7,7 +7,7 @@ declare
   obj text;
 begin
   foreach r in array array['anon', 'authenticated'] loop
-    foreach obj in array array['mesh_agents', 'mesh_invites', 'mesh_admin_audit', 'mesh_threads', 'mesh_messages'] loop
+    foreach obj in array array['mesh_agents', 'mesh_invites', 'mesh_admin_audit', 'mesh_threads', 'mesh_messages', 'mesh_live_mutuals'] loop
       if has_table_privilege(r, 'public.' || obj, 'select,insert,update,delete,truncate') then
         raise exception 'Unexpected table privilege for % on %', r, obj;
       end if;
@@ -92,7 +92,15 @@ begin
   r := public.mesh_register('create', '{"x_user_id":"3","x_handle":"newbob","api_key_hash":"c"}', guard, null);
   if r#>>'{agent,x_user_id}' is distinct from '3' or not exists (
       select 1 from public.mesh_agents where x_user_id = '2' and api_key_hash is null and not owner_opt_in
+        and x_oauth_token_enc is null and x_oauth_scopes is null and x_oauth_expires_at is null
     ) then raise exception 'Handle transfer failed'; end if;
+
+  insert into public.mesh_live_mutuals(user_a, user_b, is_mutual, checked_at, expires_at)
+    values ('1', '3', true, now(), now() + interval '1 hour');
+  if not exists (select 1 from public.mesh_live_mutuals where user_a = '1' and user_b = '3' and is_mutual) then
+    raise exception 'Live mutual cache insert failed';
+  end if;
+  delete from public.mesh_live_mutuals where user_a = '1' or user_b = '1';
 end
 $$;
 rollback;

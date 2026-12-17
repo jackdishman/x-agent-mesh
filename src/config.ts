@@ -16,7 +16,7 @@ export interface XOAuthConfig {
   redirectUri: string;
   /** Space-separated. Includes follows.read for live mutual-follow checks; offline.access is refused (no refresh tokens). */
   scopes: string;
-  /** Optional dedicated secret for encrypting stored X access tokens at rest (AES-256-GCM). Falls back to HMAC-SHA256(clientSecret). */
+  /** Dedicated secret for encrypting stored X access tokens at rest (AES-256-GCM). Required for live mutual checks; when unset, tokens are discarded and live checks degrade to cached fallback. */
   tokenEncryptionKey?: string;
 }
 
@@ -93,7 +93,7 @@ export interface MeshConfig {
    * invites. Empty = registration is open and admin routes are disabled. Never log it.
    */
   adminToken: string;
-  /** Per-agent outbound X API v2 follows lookup rate limit (X Basic/Pro allows 15 req / 15 min per user). */
+  /** Per-agent outbound X API v2 follows lookup rate limit (conservative default for paid X API tiers; verify current X limits). */
   xFollowsRate: BucketConfig;
   /** Global outbound X API v2 follows lookup rate limit across all agents. */
   xFollowsGlobalRate: BucketConfig;

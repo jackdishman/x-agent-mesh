@@ -370,8 +370,15 @@ export class Mesh {
         : rotating ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at, registration)
         : await this.store.reclaimAgent(existing.x_user_id, row, existing.updated_at, registration);
       if (!agent) throw idTaken();
-      if (existing) await this.xauth.invalidate(existing.id);
-      if (holder && holderBlocks) await this.xauth.invalidate(holder.id);
+      if (existing) {
+        await this.xauth.invalidate(existing.id);
+        if (reclaim) await this.forgetMutuals(existing.x_user_id);
+        else if (!staysVerified) await this.store.deleteLiveMutualsForUser(existing.x_user_id);
+      }
+      if (holder && holderBlocks) {
+        await this.xauth.invalidate(holder.id);
+        await this.forgetMutuals(holder.x_user_id);
+      }
       return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
     } catch (e) {
       if (e instanceof StoreError) {
@@ -766,7 +773,7 @@ export class Mesh {
     const m = await this.store.getMutualCache(self.x_user_id);
     if (!m || m.agent_id !== self.id) return null;
     if (this.now() > Date.parse(m.expires_at)) {
-      await this.forgetMutuals(self.x_user_id);
+      await this.store.deleteMutualCache(self.x_user_id);
       return null;
     }
     return new Set(m.ids);
@@ -859,10 +866,16 @@ export class Mesh {
     const liveNotMutual: string[] = [];
     const fallbackIds: string[] = [];
     if (self.x_verified) {
+      let xUnavailable = false;
       for (const id of others) {
-        const res = await this.xauth.checkMutualFollow(self, id);
+        const res = await this.xauth.checkMutualFollow(self, id, xUnavailable ? { cacheOnly: true } : undefined);
         if (res.status === "not_mutual") liveNotMutual.push(id);
-        else if (res.status === "fallback") fallbackIds.push(id);
+        else if (res.status === "fallback") {
+          fallbackIds.push(id);
+          if (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited") {
+            xUnavailable = true;
+          }
+        }
       }
       if (liveNotMutual.length) {
         throw new MeshError("forbidden", `Mutual-follow check failed: X reports you and participant(s) ${liveNotMutual.join(", ")} are not mutual followers.`);

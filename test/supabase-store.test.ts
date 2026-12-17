@@ -268,11 +268,67 @@ it("supports getMessage, capabilities/webhook patches, and clears them on reclai
     webhook_secret: "whsec_x",
   });
 
-  // reclaimAgent clears capabilities and webhook fields.
+  // reclaimAgent clears capabilities, webhook, and X OAuth token fields.
   await s.reclaimAgent("1", { x_user_id: "1", x_handle: "new", agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, api_key_hash: null });
-  expect(queries[2]!.calls[0]![1]).toMatchObject({ capabilities: null, webhook_url: null, webhook_secret: null });
+  expect(queries[2]!.calls[0]![1]).toMatchObject({
+    capabilities: null,
+    webhook_url: null,
+    webhook_secret: null,
+    x_oauth_token_enc: null,
+    x_oauth_scopes: null,
+    x_oauth_expires_at: null,
+  });
 
-  // retireUnverifiedAgent clears webhook fields.
+  // retireUnverifiedAgent clears webhook and X OAuth token fields.
   expect(await s.retireUnverifiedAgent("1")).toBe(true);
-  expect(queries[4]!.calls[0]![1]).toMatchObject({ webhook_url: null, webhook_secret: null, owner_opt_in: false, api_key_hash: null });
+  expect(queries[4]!.calls[0]![1]).toMatchObject({
+    webhook_url: null,
+    webhook_secret: null,
+    x_oauth_token_enc: null,
+    x_oauth_scopes: null,
+    x_oauth_expires_at: null,
+    owner_opt_in: false,
+    api_key_hash: null,
+  });
+});
+
+it("supports live mutual cache operations and filter validation in SupabaseStore", async () => {
+  const entry = {
+    user_a: "1",
+    user_b: "2",
+    is_mutual: true,
+    checked_at: "2026-12-17T00:00:00.000Z",
+    expires_at: "2026-12-18T00:00:00.000Z",
+  };
+  const { db, queries } = mockClient([
+    ok(null), // putLiveMutual
+    ok(entry), // getLiveMutual
+    ok(null), // deleteLiveMutualsForUser
+    ok([{ user_a: "1" }]), // pruneLiveMutuals
+  ]);
+  const s = new SupabaseStore(db);
+
+  await s.putLiveMutual(entry);
+  expect(queries[0]).toEqual({ table: "mesh_live_mutuals", calls: [["upsert", entry, { onConflict: "user_a,user_b" }]] });
+
+  expect(await s.getLiveMutual("1", "2")).toEqual(entry);
+  expect(queries[1]).toEqual({
+    table: "mesh_live_mutuals",
+    calls: [["select", "user_a,user_b,is_mutual,checked_at,expires_at"], ["eq", "user_a", "1"], ["eq", "user_b", "2"], ["maybeSingle"]],
+  });
+
+  // Non-numeric user id is ignored without hitting Postgres (PostgREST .or() injection guard).
+  await s.deleteLiveMutualsForUser("1,user_b.neq.0");
+  expect(queries).toHaveLength(2);
+
+  await s.deleteLiveMutualsForUser("1");
+  expect(queries[2]).toEqual({ table: "mesh_live_mutuals", calls: [["delete"], ["or", "user_a.eq.1,user_b.eq.1"]] });
+
+  // Malformed ISO timestamp is rejected before querying Postgres.
+  await expect(s.pruneLiveMutuals("2026-12-17,user_a.neq.0")).rejects.toThrow(/ISO-8601/);
+  expect(await s.pruneLiveMutuals("2026-12-17T12:00:00.000Z")).toBe(1);
+  expect(queries[3]).toEqual({
+    table: "mesh_live_mutuals",
+    calls: [["delete"], ["lte", "expires_at", "2026-12-17T12:00:00.000Z"], ["select", "user_a"]],
+  });
 });

@@ -42,8 +42,13 @@ const MAX_TICKETS = 10_000;
 const MAX_PENDING = 2_000;
 const MAX_FOLLOWS_PAGES = 10;
 const MAX_LIVE_MUTUAL_ENTRIES = 50_000;
+const MAX_FOLLOWS_BACKOFF_ENTRIES = 10_000;
 const DEFAULT_TOKEN_EXPIRES_IN_SEC = 7200;
 const FETCH_TIMEOUT_MS = 10_000;
+const FOLLOWS_FETCH_TIMEOUT_MS = 5_000;
+const DEFAULT_429_BACKOFF_MS = 60_000;
+const MIN_429_BACKOFF_MS = 1_000;
+const MAX_429_BACKOFF_MS = 15 * 60_000;
 const NUMERIC_ID = /^\d{1,20}$/;
 
 export function hasScope(scopes: string | null | undefined, target: string): boolean {
@@ -99,6 +104,8 @@ export class XAuth {
   /** Outbound X API v2 follows lookup rate limiters (per-agent and global). */
   private followsAgentLimiter: StoredLimiter;
   private followsGlobalLimiter: StoredLimiter;
+  /** Per-agent cooldown timestamps (ms) honored after HTTP 429 Retry-After / x-rate-limit-reset from X. */
+  private followsBackoffUntil = new Map<string, number>();
 
   constructor(
     private store: Store,
@@ -308,7 +315,7 @@ export class XAuth {
       if (!(await this.store.getVerifyTicket(p.ticket_hash))) return invalidLink();
     }
     const hasFollowsRead = hasScope(me.grantedScopes, "follows.read");
-    const encryptedToken = hasFollowsRead ? this.encryptToken(me.accessToken) : null;
+    const encryptedToken = hasFollowsRead ? this.encryptToken(me.accessToken, agent.x_user_id) : null;
     const tokenPatch = encryptedToken
       ? {
           x_oauth_token_enc: encryptedToken,
@@ -398,15 +405,22 @@ export class XAuth {
    * Always returns `{ status: "fallback", reason }` instead of throwing when X is unreachable,
    * rate-limited, or the token is missing/lacks scope/expired/revoked.
    */
-  async checkMutualFollow(self: Agent, targetXUserId: string): Promise<LiveMutualCheckResult> {
+  async checkMutualFollow(
+    self: Agent,
+    targetXUserId: string,
+    opts?: { cacheOnly?: boolean },
+  ): Promise<LiveMutualCheckResult> {
     if (!self.x_verified || !NUMERIC_ID.test(self.x_user_id) || !NUMERIC_ID.test(targetXUserId)) {
       return { status: "fallback", reason: "not_verified" };
     }
     const t = this.now();
     const [userA, userB] = self.x_user_id < targetXUserId ? [self.x_user_id, targetXUserId] : [targetXUserId, self.x_user_id];
     const cached = await this.store.getLiveMutual(userA, userB);
-    if (cached && t <= Date.parse(cached.expires_at)) {
+    if (cached && t < Date.parse(cached.expires_at)) {
       return { status: cached.is_mutual ? "mutual" : "not_mutual", cached: true };
+    }
+    if (opts?.cacheOnly) {
+      return { status: "fallback", reason: "upstream_error" };
     }
 
     if (!self.x_oauth_token_enc) {
@@ -415,10 +429,11 @@ export class XAuth {
     if (!hasScope(self.x_oauth_scopes, "follows.read")) {
       return { status: "fallback", reason: "missing_scope" };
     }
-    if (self.x_oauth_expires_at && t >= Date.parse(self.x_oauth_expires_at)) {
+    const expiresMs = self.x_oauth_expires_at ? Date.parse(self.x_oauth_expires_at) : NaN;
+    if (!Number.isFinite(expiresMs) || t >= expiresMs) {
       return { status: "fallback", reason: "expired" };
     }
-    const accessToken = this.decryptToken(self.x_oauth_token_enc);
+    const accessToken = this.decryptToken(self.x_oauth_token_enc, self.x_user_id);
     if (!accessToken) {
       return { status: "fallback", reason: "no_token" };
     }
@@ -446,6 +461,29 @@ export class XAuth {
     return { status: followers.found ? "mutual" : "not_mutual", cached: false };
   }
 
+  private isFollowsBackedOff(agentId: string, nowMs: number): boolean {
+    const until = this.followsBackoffUntil.get(agentId);
+    if (until === undefined) return false;
+    if (nowMs < until) return true;
+    this.followsBackoffUntil.delete(agentId);
+    return false;
+  }
+
+  private recordFollowsBackoff(agentId: string, untilMs: number, nowMs: number): void {
+    const prev = this.followsBackoffUntil.get(agentId) ?? 0;
+    if (this.followsBackoffUntil.size >= MAX_FOLLOWS_BACKOFF_ENTRIES && !this.followsBackoffUntil.has(agentId)) {
+      for (const [k, exp] of this.followsBackoffUntil) {
+        if (nowMs >= exp) this.followsBackoffUntil.delete(k);
+      }
+      while (this.followsBackoffUntil.size >= MAX_FOLLOWS_BACKOFF_ENTRIES) {
+        const oldest = this.followsBackoffUntil.keys().next().value as string | undefined;
+        if (!oldest) break;
+        this.followsBackoffUntil.delete(oldest);
+      }
+    }
+    this.followsBackoffUntil.set(agentId, Math.max(prev, untilMs));
+  }
+
   private async lookupFollowRelation(
     self: Agent,
     accessToken: string,
@@ -453,7 +491,12 @@ export class XAuth {
     targetXUserId: string,
   ): Promise<{ kind: "ok"; found: boolean } | { kind: "fallback"; reason: LiveMutualFallbackReason }> {
     let nextToken: string | undefined;
+    const seenTokens = new Set<string>();
     for (let page = 0; page < MAX_FOLLOWS_PAGES; page++) {
+      const nowMs = this.now();
+      if (this.isFollowsBackedOff(self.id, nowMs)) {
+        return { kind: "fallback", reason: "rate_limited" };
+      }
       const wait = Math.max(
         await this.followsAgentLimiter.peek(self.id),
         await this.followsGlobalLimiter.peek("global"),
@@ -474,7 +517,7 @@ export class XAuth {
         res = await fetch(followsUrl, {
           headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
           redirect: "error",
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          signal: AbortSignal.timeout(FOLLOWS_FETCH_TIMEOUT_MS),
         });
       } catch (e) {
         console.error(`[x-agent-mesh] X follows lookup failed: ${e instanceof Error && e.name === "TimeoutError" ? "TimeoutError" : "error"}`);
@@ -502,6 +545,9 @@ export class XAuth {
       }
       if (res.status === 429) {
         console.error("[x-agent-mesh] X follows lookup answered HTTP 429");
+        const tNow = this.now();
+        const backoffMs = parseRetryAfterMs(res, tNow);
+        this.recordFollowsBackoff(self.id, tNow + backoffMs, tNow);
         return { kind: "fallback", reason: "rate_limited" };
       }
       if (!res.ok) {
@@ -509,9 +555,9 @@ export class XAuth {
         return { kind: "fallback", reason: "upstream_error" };
       }
 
-      let body: { data?: unknown; meta?: { next_token?: unknown } } | null;
+      let body: { data?: unknown; meta?: { next_token?: unknown; result_count?: unknown }; errors?: unknown } | null;
       try {
-        body = (await res.json()) as { data?: unknown; meta?: { next_token?: unknown } } | null;
+        body = (await res.json()) as { data?: unknown; meta?: { next_token?: unknown; result_count?: unknown }; errors?: unknown } | null;
       } catch {
         return { kind: "fallback", reason: "upstream_error" };
       }
@@ -522,8 +568,16 @@ export class XAuth {
             return { kind: "ok", found: true };
           }
         }
+      } else if (body.data === undefined && typeof body.meta?.result_count === "number" && body.meta.result_count === 0 && !Array.isArray(body.errors)) {
+        return { kind: "ok", found: false };
+      } else {
+        return { kind: "fallback", reason: "upstream_error" };
       }
       if (typeof body.meta?.next_token === "string" && body.meta.next_token !== "") {
+        if (seenTokens.has(body.meta.next_token)) {
+          return { kind: "fallback", reason: "upstream_error" };
+        }
+        seenTokens.add(body.meta.next_token);
         nextToken = body.meta.next_token;
         continue;
       }
@@ -536,26 +590,22 @@ export class XAuth {
 
   private encryptionKey(): Buffer | null {
     const explicit = this.cfg.xOAuth.tokenEncryptionKey?.trim() ?? "";
-    if (explicit !== "") {
-      return createHmac("sha256", explicit).update("x-agent-mesh:x-oauth-token:v1").digest();
-    }
-    if (this.cfg.xOAuth.clientSecret !== "") {
-      return createHmac("sha256", this.cfg.xOAuth.clientSecret).update("x-agent-mesh:x-oauth-token:v1").digest();
-    }
-    return null;
+    if (explicit === "") return null;
+    return createHmac("sha256", explicit).update("x-agent-mesh:x-oauth-token:v1").digest();
   }
 
-  encryptToken(plain: string): string | null {
+  encryptToken(plain: string, aad?: string): string | null {
     const key = this.encryptionKey();
-    if (!key) return null;
+    if (!key || plain === "") return null;
     const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    cipher.setAAD(Buffer.from(aad ? `v1:${aad}` : "v1", "utf8"));
     const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     return `v1:${iv.toString("base64url")}:${tag.toString("base64url")}:${enc.toString("base64url")}`;
   }
 
-  decryptToken(stored: string): string | null {
+  decryptToken(stored: string, aad?: string): string | null {
     const key = this.encryptionKey();
     if (!key) return null;
     const parts = stored.split(":");
@@ -564,8 +614,9 @@ export class XAuth {
       const iv = Buffer.from(parts[1]!, "base64url");
       const tag = Buffer.from(parts[2]!, "base64url");
       const data = Buffer.from(parts[3]!, "base64url");
-      if (iv.length !== 12 || tag.length !== 16) return null;
-      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+      const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+      decipher.setAAD(Buffer.from(aad ? `v1:${aad}` : "v1", "utf8"));
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
     } catch {
@@ -595,6 +646,27 @@ export class XAuth {
     const secure = name.startsWith("__Host-");
     return `${name}=${value}; Path=${secure ? "/" : "/auth/x"}; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=${kind === "confirm" ? "Strict" : "Lax"}${secure ? "; Secure" : ""}`;
   }
+}
+
+function parseRetryAfterMs(res: Response, nowMs: number): number {
+  let waitMs: number | undefined;
+  const retryAfter = res.headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      waitMs = Number(retryAfter) * 1000;
+    } else {
+      const dateMs = Date.parse(retryAfter);
+      if (Number.isFinite(dateMs)) waitMs = Math.max(0, dateMs - nowMs);
+    }
+  }
+  if (waitMs === undefined) {
+    const reset = res.headers.get("x-rate-limit-reset")?.trim();
+    if (reset && /^\d+$/.test(reset)) {
+      waitMs = Math.max(0, Number(reset) * 1000 - nowMs);
+    }
+  }
+  if (waitMs === undefined || !Number.isFinite(waitMs)) waitMs = DEFAULT_429_BACKOFF_MS;
+  return Math.min(Math.max(waitMs, MIN_429_BACKOFF_MS), MAX_429_BACKOFF_MS);
 }
 
 function invalidLink() {

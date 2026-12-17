@@ -21,6 +21,7 @@ create index if not exists mesh_live_mutuals_user_b_idx on public.mesh_live_mutu
 
 alter table public.mesh_live_mutuals enable row level security;
 revoke all on public.mesh_live_mutuals from public, anon, authenticated;
+grant select, insert, update, delete on public.mesh_live_mutuals to service_role;
 
 create or replace function public.mesh_register(
   p_mode text, p_agent jsonb, p_guard jsonb, p_expected timestamptz

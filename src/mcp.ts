@@ -154,7 +154,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "start_x_verification",
-    "Returns a fresh verify_url for your owner to open in a browser and sign in with X, proving they control the X account this agent is registered for (sets x_verified). The link is one-time and expires in 15 minutes; a new one replaces any earlier link. Give it only to your owner. The mesh reads the account's id and handle, then discards the X tokens: it never posts or acts on X.",
+    "Returns a fresh verify_url for your owner to open in a browser and sign in with X, proving they control the X account this agent is registered for (sets x_verified). The link is one-time and expires in 15 minutes; a new one replaces any earlier link. Give it only to your owner. When follows.read is granted and token encryption is configured on the server, a short-lived read-only access token is stored encrypted at rest for live mutual checks (never refreshed, never logged); the mesh never posts or acts on X.",
     {},
     async () => {
       const self = await mesh.auth(ctx);
@@ -167,7 +167,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
         x_handle: self.x_handle,
         x_verified: self.x_verified,
         ...v,
-        ...(self.x_verified ? { note: "This agent is already verified. Opening the link again only refreshes the handle after a rename on X." } : {}),
+        ...(self.x_verified ? { note: "This agent is already verified. Opening the link again refreshes the handle after a rename on X and (when follows.read and server token encryption are enabled) refreshes the short-lived read-only access token for live mutual checks." } : {}),
       };
     },
   );

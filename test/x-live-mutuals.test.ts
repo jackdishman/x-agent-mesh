@@ -37,8 +37,8 @@ interface MockX {
   throwOnFollows?: boolean;
 }
 
-const jsonRes = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const jsonRes = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
 
 let mockX: MockX;
 let errors: ReturnType<typeof vi.spyOn>;
@@ -386,8 +386,12 @@ describe("live X mutual-follow checks (follows.read)", () => {
       const rawDb = readFileSync(dbPath, "utf8");
       expect(rawDb).not.toContain(ACCESS_TOKEN);
 
-      // Snapshot must scrub x_oauth_token_enc from the backup copy.
+      // Snapshot must scrub x_oauth_token_enc from the backup copy (both queryable rows and raw bytes).
+      const aliceEnc = (await store1.getAgentByXUserId("1"))!.x_oauth_token_enc!;
       const snap = store1.snapshot(snapDir, 7, t);
+      const rawSnap = readFileSync(snap.path, "utf8");
+      expect(rawSnap).not.toContain(ACCESS_TOKEN);
+      expect(rawSnap).not.toContain(aliceEnc);
       const snapStore = new SqliteStore(snap.path);
       const snapAlice = await snapStore.getAgentByXUserId("1");
       expect(snapAlice?.x_oauth_token_enc).toBeNull();
@@ -412,5 +416,258 @@ describe("live X mutual-follow checks (follows.read)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("degrades to cached fallback and never stores plaintext when X_TOKEN_ENCRYPTION_KEY is unset", async () => {
+    const s = await setup(new MemoryStore(), {
+      xOAuth: { ...xOAuthWithFollows, tokenEncryptionKey: "" },
+    });
+    expect(s.mesh.xauth.encryptToken(ACCESS_TOKEN, "1")).toBeNull();
+
+    const alice = await regAndVerify(s, "1", "alice");
+    await regAndVerify(s, "2", "bob");
+
+    // Even though follows.read was granted and X_CLIENT_SECRET is set, no token is stored without X_TOKEN_ENCRYPTION_KEY.
+    const aliceRow = await s.mesh.store.getAgentByXUserId("1");
+    expect(aliceRow?.x_verified).toBe(true);
+    expect(aliceRow?.x_oauth_token_enc).toBeNull();
+    expect(aliceRow?.x_oauth_expires_at).toBeNull();
+    expect(alice.cbHtml).toContain("did not keep any X token");
+
+    // Without cached mutuals, fallback requires list_mutual_agents (0 outbound X follows calls).
+    const noCache = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Needs cache", participant_x_user_ids: ["2"] });
+    expect(noCache.isError).toBe(true);
+    expect(noCache.body.message).toContain("no recent mutual set");
+    expect(followsCalls()).toHaveLength(0);
+
+    // With cached mutuals, fallback succeeds cleanly with 0 outbound X follows calls.
+    await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2"], following_ids: ["2"] });
+    const ok = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Fallback ok", participant_x_user_ids: ["2"] });
+    expect(ok.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(0);
+  });
+
+  it("uses random IVs and verifies AES-256-GCM auth tag and AAD", () => {
+    const mesh = new Mesh(new MemoryStore(), testConfig({ xOAuth: xOAuthWithFollows }));
+    const c1 = mesh.xauth.encryptToken(ACCESS_TOKEN, "1")!;
+    const c2 = mesh.xauth.encryptToken(ACCESS_TOKEN, "1")!;
+    expect(c1).toMatch(/^v1:/);
+    expect(c2).toMatch(/^v1:/);
+    expect(c1).not.toBe(c2); // random 12-byte IV every time
+    expect(c1.split(":")[1]).not.toBe(c2.split(":")[1]);
+    expect(mesh.xauth.decryptToken(c1, "1")).toBe(ACCESS_TOKEN);
+
+    // Wrong AAD (cross-user swap) fails auth.
+    expect(mesh.xauth.decryptToken(c1, "2")).toBeNull();
+
+    // Tampered IV, auth tag, or ciphertext fails GCM verification.
+    const flipFirstByte = (b64: string) => {
+      const buf = Buffer.from(b64, "base64url");
+      buf[0] = (buf[0] ?? 0) ^ 0xff;
+      return buf.toString("base64url");
+    };
+    const [ver, iv, tag, ct] = c1.split(":");
+    expect(mesh.xauth.decryptToken(`${ver}:${flipFirstByte(iv!)}:${tag}:${ct}`, "1")).toBeNull();
+    expect(mesh.xauth.decryptToken(`${ver}:${iv}:${flipFirstByte(tag!)}:${ct}`, "1")).toBeNull();
+    expect(mesh.xauth.decryptToken(`${ver}:${iv}:${tag}:${flipFirstByte(ct!)}`, "1")).toBeNull();
+
+    // Different key cannot decrypt.
+    const otherMesh = new Mesh(
+      new MemoryStore(),
+      testConfig({ xOAuth: { ...xOAuthWithFollows, tokenEncryptionKey: "different-encryption-key" } }),
+    );
+    expect(otherMesh.xauth.decryptToken(c1, "1")).toBeNull();
+  });
+
+  it("respects HTTP 429 Retry-After (seconds and HTTP-date) and x-rate-limit-reset before retrying X", async () => {
+    let t = 1_800_000_000_000;
+    const s = await setup(new MemoryStore(), {}, () => t);
+    const alice = await regAndVerify(s, "1", "alice");
+    await regAndVerify(s, "2", "bob");
+    await regAndVerify(s, "3", "carol");
+    await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2", "3"], following_ids: ["2", "3"] });
+
+    // 429 with Retry-After: 120 seconds -> backs off for 120s.
+    mockX.following = () => jsonRes(429, { title: "Too Many Requests" }, { "Retry-After": "120" });
+    const p1 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Hit 429", participant_x_user_ids: ["2"] });
+    expect(p1.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(1);
+
+    // 60s later (still inside Retry-After window): zero outbound X calls, falls back cleanly.
+    t += 60_000;
+    mockX.following = () => jsonRes(200, { data: [{ id: "2" }, { id: "3" }], meta: { result_count: 2 } });
+    const p2 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Still backed off", participant_x_user_ids: ["2"] });
+    expect(p2.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(1);
+
+    // Advance past 120s: X is queried again, now returns 429 with HTTP-date Retry-After (+90s).
+    t += 61_000;
+    const retryDate = new Date(t + 90_000).toUTCString();
+    mockX.following = () => jsonRes(429, { title: "Too Many Requests" }, { "Retry-After": retryDate });
+    const p2b = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Hit HTTP-date", participant_x_user_ids: ["2"] });
+    expect(p2b.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(2);
+
+    // 45s later: still inside HTTP-date Retry-After window -> zero outbound calls.
+    t += 45_000;
+    const p2c = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Inside HTTP-date", participant_x_user_ids: ["2"] });
+    expect(p2c.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(2);
+
+    // Advance past HTTP-date: X is queried again, now returns 429 with x-rate-limit-reset (+45s).
+    t += 46_000;
+    const resetEpoch = Math.floor((t + 45_000) / 1000);
+    mockX.following = () => jsonRes(429, { title: "Too Many Requests" }, { "x-rate-limit-reset": String(resetEpoch) });
+    const p3 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Hit reset header", participant_x_user_ids: ["3"] });
+    expect(p3.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(3);
+
+    // 20s later: still within x-rate-limit-reset window -> zero outbound calls.
+    t += 20_000;
+    const p4 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Inside reset", participant_x_user_ids: ["3"] });
+    expect(p4.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(3);
+
+    // Advance past reset: X is queried again and succeeds live.
+    t += 30_000;
+    mockX.following = () => jsonRes(200, { data: [{ id: "2" }, { id: "3" }], meta: { result_count: 2 } });
+    mockX.followers = () => jsonRes(200, { data: [{ id: "2" }, { id: "3" }], meta: { result_count: 2 } });
+    const p5 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "After reset", participant_x_user_ids: ["3"] });
+    expect(p5.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(5); // +1 following, +1 followers
+  });
+
+  it("handles pagination edge cases safely (loop token, page cap truncation, empty list, HTTP 200 errors)", async () => {
+    const s = await setup(new MemoryStore());
+    const alice = await regAndVerify(s, "1", "alice");
+    await regAndVerify(s, "2", "bob");
+    await regAndVerify(s, "3", "carol");
+    await regAndVerify(s, "4", "dave");
+    await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2", "3", "4"], following_ids: ["2", "3", "4"] });
+
+    // 1. Repeated next_token loop aborts early as upstream_error (falls back, does NOT cache false negative).
+    mockX.following = () => jsonRes(200, { data: [{ id: "99" }], meta: { result_count: 1, next_token: "loop-tok" } });
+    const pLoop = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Loop token", participant_x_user_ids: ["2"] });
+    expect(pLoop.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(2); // page 1 gets loop-tok, page 2 repeats loop-tok and aborts
+    expect(await s.mesh.store.getLiveMutual("1", "2")).toBeNull();
+
+    // 2. HTTP 200 with { errors: [...] } and no data falls back instead of caching is_mutual: false.
+    const callsBeforeErr = followsCalls().length;
+    mockX.following = () => jsonRes(200, { errors: [{ title: "Not Found Error" }] });
+    const pErr200 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "200 errors", participant_x_user_ids: ["2"] });
+    expect(pErr200.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(callsBeforeErr + 1);
+    expect(await s.mesh.store.getLiveMutual("1", "2")).toBeNull();
+
+    // 3. More than 10 pages truncates and falls back instead of falsely claiming not_mutual.
+    const callsBeforeTrunc = followsCalls().length;
+    let pageNum = 0;
+    mockX.following = () => jsonRes(200, { data: [{ id: "99" }], meta: { result_count: 1, next_token: `p${++pageNum}` } });
+    const pTrunc = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Truncated", participant_x_user_ids: ["3"] });
+    expect(pTrunc.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(callsBeforeTrunc + 10);
+    expect(await s.mesh.store.getLiveMutual("1", "3")).toBeNull();
+
+    // 4. Genuine empty following list ({ meta: { result_count: 0 } }) confirms not_mutual and rejects.
+    mockX.following = () => jsonRes(200, { meta: { result_count: 0 } });
+    const pEmpty = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Truly empty", participant_x_user_ids: ["4"] });
+    expect(pEmpty.isError).toBe(true);
+    expect(pEmpty.body.error).toBe("forbidden");
+    expect((await s.mesh.store.getLiveMutual("1", "4"))?.is_mutual).toBe(false);
+  });
+
+  it("does not block on X timeouts and short-circuits remaining uncached participants while honoring cached denials", async () => {
+    const s = await setup(new MemoryStore());
+    const alice = await regAndVerify(s, "1", "alice");
+    await regAndVerify(s, "2", "bob");
+    await regAndVerify(s, "3", "carol");
+    await regAndVerify(s, "4", "dave");
+    await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2", "3", "4"], following_ids: ["2", "3", "4"] });
+
+    // Pre-cache (1, 4) as not_mutual via live check.
+    mockX.following = () => jsonRes(200, { meta: { result_count: 0 } });
+    const denied = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Pre-cache", participant_x_user_ids: ["4"] });
+    expect(denied.isError).toBe(true);
+
+    // Now X times out on every follows lookup.
+    const callsBefore = followsCalls().length;
+    mockX.following = () => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    };
+
+    // Multi-participant proposal [2, 3]: only 1 failing outbound X call is attempted, both fall back cleanly.
+    const ok = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Group during outage", participant_x_user_ids: ["2", "3"] });
+    expect(ok.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(callsBefore + 1);
+
+    // Multi-participant proposal [2, 4] during outage: cached not_mutual for 4 is STILL enforced!
+    const stillDenied = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Cached denial", participant_x_user_ids: ["2", "4"] });
+    expect(stillDenied.isError).toBe(true);
+    expect(stillDenied.body.message).toContain("4");
+  });
+
+  it("preserves unexpired live mutual cache when self-reported mutual_cache expires, never leaks tokens in admin, and clears tokens on reclaim/handle change", async () => {
+    let t = 1_800_000_000_000;
+    const s = await setup(new MemoryStore(), { adminToken: "op-secret" }, () => t);
+    const opCtx = { ip: "127.0.0.1", adminToken: "op-secret" };
+    const inv1 = await s.mesh.mintInvite(opCtx, {});
+    const inv2 = await s.mesh.mintInvite(opCtx, {});
+    const alice = await regAndVerify(s, "1", "alice", inv1.invite_token);
+    await regAndVerify(s, "2", "bob", inv2.invite_token);
+
+    // Admin listAgents must never expose x_oauth_token_enc, x_oauth_scopes, or plaintext token.
+    const listed = await s.mesh.listAgents(opCtx, 50, 0);
+    const serializedAdmin = JSON.stringify(listed);
+    expect(serializedAdmin).not.toContain(ACCESS_TOKEN);
+    expect(serializedAdmin).not.toContain("x_oauth_token_enc");
+    expect(serializedAdmin).not.toContain("v1:");
+
+    // Populate self-reported mutual_cache at t=0.
+    await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2"], following_ids: ["2"] });
+
+    // Advance 1h and populate live mutual cache (expires at t + 25h).
+    t += 3_600_000;
+    const p1 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Populate live", participant_x_user_ids: ["2"] });
+    expect(p1.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(2);
+
+    // Advance to t + 24h + 1s: self-reported mutual_cache is expired (and token expired),
+    // but live mutual cache is STILL valid until t + 25h!
+    t += 23 * 3_600_000 + 1000;
+    const p2 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Live cache survives", participant_x_user_ids: ["2"] });
+    expect(p2.isError).toBe(false);
+    expect(followsCalls()).toHaveLength(2); // served from live mutual cache, not wiped by expired mutual_cache!
+
+    // Rotating Alice with a different handle clears x_verified, stored token, and live mutuals.
+    const renamed = await call(s.mesh, alice.ctx, "register_agent", {
+      x_user_id: "1",
+      x_handle: "alice_renamed",
+      owner_opt_in: true,
+    });
+    expect(renamed.isError).toBe(false);
+    const afterRename = await s.mesh.store.getAgentByXUserId("1");
+    expect(afterRename?.x_verified).toBe(false);
+    expect(afterRename?.x_oauth_token_enc).toBeNull();
+    expect(afterRename?.x_oauth_scopes).toBeNull();
+    expect(afterRename?.x_oauth_expires_at).toBeNull();
+    expect(await s.mesh.store.getLiveMutual("1", "2")).toBeNull();
+
+    // Advance past 24h unverified hold and reclaim Alice's registration -> tokens remain cleared.
+    t += 24 * 3_600_000 + 1000;
+    const inv3 = await s.mesh.mintInvite(opCtx, {});
+    const reclaimed = await call(s.mesh, { ip: "ip-new" }, "register_agent", {
+      x_user_id: "1",
+      x_handle: "alice_reclaimed",
+      owner_opt_in: true,
+      invite_token: inv3.invite_token,
+    });
+    expect(reclaimed.isError).toBe(false);
+    const afterReclaim = await s.mesh.store.getAgentByXUserId("1");
+    expect(afterReclaim?.x_oauth_token_enc).toBeNull();
+    expect(afterReclaim?.x_oauth_scopes).toBeNull();
+    expect(afterReclaim?.x_oauth_expires_at).toBeNull();
   });
 });
