@@ -243,6 +243,20 @@ describe("live X mutual-follow checks (user.fields=connection_status)", () => {
       expect(r4.isError).toBe(true);
       expect(r4.body.error).toBe("forbidden");
       expect(lookupCalls()).toHaveLength(3);
+
+      // Additional connection_status values: follow_request_sent alone is not mutual; extra statuses alongside both still count as mutual.
+      await regAndVerify(s, "5", "eve");
+      await regAndVerify(s, "6", "frank");
+      mockX.userLookup = (_u, id) =>
+        id === "5"
+          ? userRes(id, ["follow_request_sent"])
+          : userRes(id, ["following", "followed_by", "muting"]);
+      const r5 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Pending follow request", participant_x_user_ids: ["5"] });
+      expect(r5.isError).toBe(true);
+      expect(r5.body.error).toBe("forbidden");
+      const r6 = await call(s.mesh, alice.ctx, "propose_goal", { goal: "Mutual plus muting", participant_x_user_ids: ["6"] });
+      expect(r6.isError).toBe(false);
+      expect(lookupCalls()).toHaveLength(5);
     });
 
     it("falls back gracefully on missing/non-array connection_status and error payloads without caching", async () => {
@@ -256,7 +270,10 @@ describe("live X mutual-follow checks (user.fields=connection_status)", () => {
         ["string connection_status", { data: { id: "2", connection_status: "following" } }],
         ["null connection_status", { data: { id: "2", connection_status: null } }],
         ["object connection_status", { data: { id: "2", connection_status: { following: true } } }],
+        ["non-string elements in connection_status", { data: { id: "2", connection_status: [123, null] } }],
         ["HTTP 200 errors without data", { errors: [{ title: "Not Found Error" }] }],
+        ["HTTP 200 errors alongside partial data", { data: { id: "2", connection_status: [] }, errors: [{ title: "Authorization Error" }] }],
+        ["mismatched data.id", { data: { id: "999", connection_status: [] } }],
         ["null data", { data: null }],
       ];
 

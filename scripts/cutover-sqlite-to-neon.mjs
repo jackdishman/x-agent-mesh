@@ -29,6 +29,7 @@ export const CUTOVER_TABLES = [
   "mesh_verify_tickets",
   "mesh_oauth_states",
   "mesh_mutual_cache",
+  "mesh_live_mutuals",
   "mesh_rate_limits",
 ];
 
@@ -145,6 +146,9 @@ function normalizeRow(table, r) {
         owner_opt_in: toBool(r.owner_opt_in),
         opted_in_at: toIso(r.opted_in_at),
         x_verified: toBool(r.x_verified),
+        x_oauth_token_enc: asText(r.x_oauth_token_enc),
+        x_oauth_scopes: asText(r.x_oauth_scopes),
+        x_oauth_expires_at: toIso(r.x_oauth_expires_at),
         api_key_hash: asText(r.api_key_hash),
         ban_reason: asText(r.ban_reason),
         quota_bytes: r.quota_bytes == null ? null : Number(r.quota_bytes),
@@ -232,6 +236,14 @@ function normalizeRow(table, r) {
         expires_at: toIso(r.expires_at),
       };
     }
+    case "mesh_live_mutuals":
+      return {
+        user_a: asText(r.user_a),
+        user_b: asText(r.user_b),
+        is_mutual: toBool(r.is_mutual),
+        checked_at: toIso(r.checked_at),
+        expires_at: toIso(r.expires_at),
+      };
     case "mesh_rate_limits":
       return {
         scope: asText(r.scope),
@@ -261,6 +273,8 @@ function sortKey(table, row) {
       return row.state_hash;
     case "mesh_mutual_cache":
       return row.x_user_id;
+    case "mesh_live_mutuals":
+      return `${row.user_a}\u0000${row.user_b}`;
     case "mesh_rate_limits":
       return `${row.scope}\u0000${row.key}`;
     default:
@@ -380,11 +394,13 @@ export async function applyCutover(sqlitePath, executor, opts = {}) {
       sql: `insert into mesh_agents (
               id, x_user_id, x_handle, agent_card_url, display_name, capabilities,
               webhook_url, webhook_secret, owner_opt_in, opted_in_at, x_verified,
+              x_oauth_token_enc, x_oauth_scopes, x_oauth_expires_at,
               api_key_hash, ban_reason, quota_bytes, stored_bytes, created_at, updated_at
             ) values (
               $1::uuid, $2, $3, $4, $5, $6::jsonb,
               $7, $8, $9, $10::timestamptz, $11,
-              $12, $13, $14::bigint, $15::bigint, $16::timestamptz, $17::timestamptz
+              $12, $13, $14::timestamptz,
+              $15, $16, $17::bigint, $18::bigint, $19::timestamptz, $20::timestamptz
             )
             on conflict (id) do update set
               x_user_id = excluded.x_user_id,
@@ -397,6 +413,9 @@ export async function applyCutover(sqlitePath, executor, opts = {}) {
               owner_opt_in = excluded.owner_opt_in,
               opted_in_at = excluded.opted_in_at,
               x_verified = excluded.x_verified,
+              x_oauth_token_enc = excluded.x_oauth_token_enc,
+              x_oauth_scopes = excluded.x_oauth_scopes,
+              x_oauth_expires_at = excluded.x_oauth_expires_at,
               api_key_hash = excluded.api_key_hash,
               ban_reason = excluded.ban_reason,
               quota_bytes = excluded.quota_bytes,
@@ -407,6 +426,7 @@ export async function applyCutover(sqlitePath, executor, opts = {}) {
         a.id, a.x_user_id, a.x_handle, a.agent_card_url, a.display_name,
         a.capabilities === null ? null : JSON.stringify(a.capabilities),
         a.webhook_url, a.webhook_secret, a.owner_opt_in, a.opted_in_at, a.x_verified,
+        a.x_oauth_token_enc, a.x_oauth_scopes, a.x_oauth_expires_at,
         a.api_key_hash, a.ban_reason, a.quota_bytes, a.stored_bytes, a.created_at, a.updated_at,
       ],
     });
@@ -568,6 +588,18 @@ export async function applyCutover(sqlitePath, executor, opts = {}) {
               updated_at = excluded.updated_at,
               expires_at = excluded.expires_at`,
       params: [mc.x_user_id, mc.agent_id, mc.ids, mc.id_count, mc.updated_at, mc.expires_at],
+    });
+  }
+
+  for (const lm of data.mesh_live_mutuals) {
+    queries.push({
+      sql: `insert into mesh_live_mutuals (user_a, user_b, is_mutual, checked_at, expires_at)
+            values ($1, $2, $3, $4::timestamptz, $5::timestamptz)
+            on conflict (user_a, user_b) do update set
+              is_mutual = excluded.is_mutual,
+              checked_at = excluded.checked_at,
+              expires_at = excluded.expires_at`,
+      params: [lm.user_a, lm.user_b, lm.is_mutual, lm.checked_at, lm.expires_at],
     });
   }
 

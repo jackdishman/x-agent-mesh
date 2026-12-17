@@ -350,7 +350,7 @@ Postgres (`mesh_rate_limits`):
 
 | Kept in memory (`POSTGRES_MEMORY_RATE_SCOPES`) | Persisted in Postgres (`mesh_rate_limits`) |
 | --- | --- |
-| `health` (`GET /healthz`), `http` (pre-auth per-IP), `card` (agent card lookups), `invite_page` (invite page views) | `admin_fail`, `auth_fail`, `register_ip`, `agent`, `write`, `mutual`, `mutual_ip`, `xauth_preview`, `xauth_login` |
+| `health` (`GET /healthz`), `http` (pre-auth per-IP), `card` (agent card lookups), `invite_page` (invite page views) | `admin_fail`, `auth_fail`, `register_ip`, `agent`, `write`, `mutual`, `mutual_ip`, `xauth_preview`, `xauth_login`, `x_follows_agent`, `x_follows_global` |
 
 If you want Neon to remain fully asleep during long idle periods, you can also set
 `MESH_PRUNE_INTERVAL_MIN=0` and run pruning on demand via `POST /admin/prune` (or an external cron).

@@ -545,11 +545,18 @@ export class XAuth {
       return { kind: "fallback", reason: "upstream_error" };
     }
     if (!body || typeof body !== "object") return { kind: "fallback", reason: "upstream_error" };
+    if (body.errors !== undefined && (!Array.isArray(body.errors) || body.errors.length > 0)) {
+      return { kind: "fallback", reason: "upstream_error" };
+    }
     if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
       return { kind: "fallback", reason: "upstream_error" };
     }
-    const connectionStatus = (body.data as { connection_status?: unknown }).connection_status;
-    if (!Array.isArray(connectionStatus)) {
+    const dataObj = body.data as { id?: unknown; connection_status?: unknown };
+    if (dataObj.id !== undefined && dataObj.id !== targetXUserId) {
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+    const connectionStatus = dataObj.connection_status;
+    if (!Array.isArray(connectionStatus) || !connectionStatus.every((v) => typeof v === "string")) {
       return { kind: "fallback", reason: "upstream_error" };
     }
     const isMutual = connectionStatus.includes("following") && connectionStatus.includes("followed_by");

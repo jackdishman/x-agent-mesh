@@ -46,6 +46,74 @@ describe("Neon migration runner (scripts/migrate-neon.mjs)", () => {
     }
   });
 
+  it("safely applies 0003_x_live_mutuals.sql incrementally onto a Neon DB that already has 0001 and 0002 with existing data", async () => {
+    const srcDir = resolve(import.meta.dirname, "..", "db", "neon", "migrations");
+    const stageDir = mkdtempSync(join(tmp, "mig-upgrade-"));
+    writeFileSync(join(stageDir, "0001_initial_schema.sql"), readFileSync(join(srcDir, "0001_initial_schema.sql"), "utf8"));
+    writeFileSync(join(stageDir, "0002_functions.sql"), readFileSync(join(srcDir, "0002_functions.sql"), "utf8"));
+
+    const db = new PGlite();
+    const exec = createPGliteExecutor(db);
+    try {
+      // Phase 1: DB already migrated through 0001 + 0002 with existing rows.
+      const before = await applyNeonMigrations(exec, stageDir);
+      expect(before.applied).toEqual(["0001_initial_schema.sql", "0002_functions.sql"]);
+
+      const store = new PostgresStore(exec);
+      const alice = await store.insertAgent(newAgent("1", "alice"));
+      const bob = await store.insertAgent(newAgent("2", "bob"));
+      const t = await store.insertThread({
+        goal: "Existing pre-0003 thread",
+        proposer_x_user_id: "1",
+        participants: ["1", "2"],
+        accepted_by: ["1"],
+        status: "proposed",
+      });
+
+      // Phase 2: Add 0003_x_live_mutuals.sql and migrate in place.
+      writeFileSync(join(stageDir, "0003_x_live_mutuals.sql"), readFileSync(join(srcDir, "0003_x_live_mutuals.sql"), "utf8"));
+      const after = await applyNeonMigrations(exec, stageDir);
+      expect(after.applied).toEqual(["0003_x_live_mutuals.sql"]);
+      expect(after.skipped).toEqual(["0001_initial_schema.sql", "0002_functions.sql"]);
+
+      // Existing rows are preserved with null x_oauth_* fields.
+      const aliceAfter = await store.getAgentByXUserId("1");
+      expect(aliceAfter?.id).toBe(alice.id);
+      expect(aliceAfter?.x_oauth_token_enc).toBeNull();
+      expect(aliceAfter?.x_oauth_scopes).toBeNull();
+      expect(aliceAfter?.x_oauth_expires_at).toBeNull();
+      expect((await store.getThread(t.id))?.goal).toBe("Existing pre-0003 thread");
+
+      // New x_oauth_* token persistence/clearing and mesh_live_mutuals work on the upgraded DB.
+      const withTok = await store.updateAgent(
+        "1",
+        { x_verified: true, x_oauth_token_enc: "v1:iv:tag:ct", x_oauth_scopes: "users.read follows.read", x_oauth_expires_at: "2027-01-01T00:00:00.000Z" },
+        aliceAfter!.updated_at,
+      );
+      expect(withTok.x_oauth_token_enc).toBe("v1:iv:tag:ct");
+      expect(withTok.x_oauth_scopes).toBe("users.read follows.read");
+      expect(withTok.x_oauth_expires_at).toBe("2027-01-01T00:00:00.000Z");
+
+      await store.putLiveMutual({
+        user_a: "1",
+        user_b: "2",
+        is_mutual: true,
+        checked_at: "2026-12-17T00:00:00.000Z",
+        expires_at: "2026-12-18T00:00:00.000Z",
+      });
+      expect(await store.getLiveMutual("1", "2")).toEqual({
+        user_a: "1",
+        user_b: "2",
+        is_mutual: true,
+        checked_at: "2026-12-17T00:00:00.000Z",
+        expires_at: "2026-12-18T00:00:00.000Z",
+      });
+      expect(bob.x_user_id).toBe("2");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("detects checksum mismatch if an already-applied migration file is modified", async () => {
     const dir = mkdtempSync(join(tmp, "mig-"));
     writeFileSync(join(dir, "0001_test.sql"), "create table t_mig (id int primary key);\n");
@@ -107,11 +175,14 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
     const sqliteFile = join(tmp, "source.db");
     const sqlite = new SqliteStore(sqliteFile);
 
-    // Populate all 9 tables in SQLite
+    // Populate all 10 tables in SQLite (including x_oauth_* columns and mesh_live_mutuals)
     const a1 = await sqlite.insertAgent(newAgent("1", "alice"));
     const a2 = await sqlite.insertAgent(newAgent("2", "bob"));
     await sqlite.updateAgent("1", {
       x_verified: true,
+      x_oauth_token_enc: "v1:cutover-iv:cutover-tag:cutover-ct",
+      x_oauth_scopes: "users.read tweet.read follows.read",
+      x_oauth_expires_at: "2026-12-31T02:00:00.000Z",
       capabilities: { tags: ["travel", "ops"], description: "Travel coordinator" },
       webhook_url: "https://alice.example/hook",
       webhook_secret: "sec-alice",
@@ -177,6 +248,20 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
       updated_at: "2026-11-16T00:00:00.000Z",
       expires_at: "2026-12-31T00:00:00.000Z",
     });
+    await sqlite.putLiveMutual({
+      user_a: "1",
+      user_b: "2",
+      is_mutual: true,
+      checked_at: "2026-11-16T00:00:00.000Z",
+      expires_at: "2026-11-17T00:00:00.000Z",
+    });
+    await sqlite.putLiveMutual({
+      user_a: "1",
+      user_b: "3",
+      is_mutual: false,
+      checked_at: "2026-11-16T01:00:00.000Z",
+      expires_at: "2026-11-17T01:00:00.000Z",
+    });
     await sqlite.rate({ scope: "agent", key: a1.id, capacity: 20, refillPerSec: 1, cost: 3 }, 1_700_000_000_000, "take");
 
     const expectedTotalBytes = await sqlite.getTotalStoredBytes();
@@ -197,6 +282,7 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
       expect(dry.tables.mesh_verify_tickets.count).toBe(1);
       expect(dry.tables.mesh_oauth_states.count).toBe(1);
       expect(dry.tables.mesh_mutual_cache.count).toBe(1);
+      expect(dry.tables.mesh_live_mutuals.count).toBe(2);
       expect(dry.tables.mesh_rate_limits.count).toBe(1);
 
       const beforeVerify = await verifyCutover(sqliteFile, harness.executor);
@@ -222,24 +308,45 @@ describe("SQLite -> Neon Postgres cutover script (scripts/cutover-sqlite-to-neon
       // Refuses non-empty target unless explicitly forced
       await expect(applyCutover(sqliteFile, harness.executor)).rejects.toThrow(/non-empty.*--force/i);
 
-      // PostgresStore operates seamlessly on migrated data (including audit identity sequence & pruning!)
+      // PostgresStore operates seamlessly on migrated data (including x_oauth_*, mesh_live_mutuals, audit identity sequence & pruning!)
       const pgStore = new PostgresStore(harness.executor);
       expect(await pgStore.getTotalStoredBytes()).toBe(expectedTotalBytes);
-      expect((await pgStore.getAgentByXUserId("1"))?.capabilities).toEqual({ tags: ["travel", "ops"], description: "Travel coordinator" });
+      const pgAlice = await pgStore.getAgentByXUserId("1");
+      expect(pgAlice?.capabilities).toEqual({ tags: ["travel", "ops"], description: "Travel coordinator" });
+      expect(pgAlice?.x_oauth_token_enc).toBe("v1:cutover-iv:cutover-tag:cutover-ct");
+      expect(pgAlice?.x_oauth_scopes).toBe("users.read tweet.read follows.read");
+      expect(pgAlice?.x_oauth_expires_at).toBe("2026-12-31T02:00:00.000Z");
+      expect(await pgStore.getLiveMutual("1", "2")).toEqual({
+        user_a: "1",
+        user_b: "2",
+        is_mutual: true,
+        checked_at: "2026-11-16T00:00:00.000Z",
+        expires_at: "2026-11-17T00:00:00.000Z",
+      });
+      expect(await pgStore.getLiveMutual("1", "3")).toEqual({
+        user_a: "1",
+        user_b: "3",
+        is_mutual: false,
+        checked_at: "2026-11-16T01:00:00.000Z",
+        expires_at: "2026-11-17T01:00:00.000Z",
+      });
       await pgStore.writeAudit({ actor: "operator", action: "post_cutover", target: "1", details: { ok: true } });
       const audits = await pgStore.listAudit(10);
       expect(audits[0]!.id).toBe(3);
 
-      // 4. Verify detects drift after Postgres is mutated
+      // 4. Verify detects drift after Postgres is mutated (including mesh_live_mutuals)
+      await pgStore.deleteLiveMutualsForUser("3");
       const drifted = await verifyCutover(sqliteFile, harness.executor);
       expect(drifted.ok).toBe(false);
       expect(drifted.tables.mesh_admin_audit.match).toBe(false);
+      expect(drifted.tables.mesh_live_mutuals.match).toBe(false);
 
       // Explicit --force atomically replaces the drifted target and restores exact parity
       await applyCutover(sqliteFile, harness.executor, { force: true });
       const reVerified = await verifyCutover(sqliteFile, harness.executor);
       expect(reVerified.ok).toBe(true);
       expect(reVerified.tables.mesh_admin_audit.postgresCount).toBe(2);
+      expect(reVerified.tables.mesh_live_mutuals.postgresCount).toBe(2);
 
       // Sequence still advances past migrated max(id) after forced replace
       await pgStore.writeAudit({ actor: "operator", action: "after_force", target: "1", details: { ok: true } });

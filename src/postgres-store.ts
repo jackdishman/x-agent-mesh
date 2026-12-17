@@ -70,9 +70,9 @@ export interface PostgresExecutor {
  *   - "invite_page" (GET /invite/<token> per-IP limiter)
  *
  * All other scopes ("admin_fail", "auth_fail", "register_ip", "agent", "write",
- * "mutual", "mutual_ip", "xauth_preview", "xauth_login", etc.) are persisted in
- * Postgres (`mesh_rate_limits`) so security and quota limits survive restarts and
- * are shared across machines.
+ * "mutual", "mutual_ip", "xauth_preview", "xauth_login", "x_follows_agent",
+ * "x_follows_global", etc.) are persisted in Postgres (`mesh_rate_limits`) so
+ * security and quota limits survive restarts and are shared across machines.
  */
 export const POSTGRES_MEMORY_RATE_SCOPES: ReadonlySet<string> = new Set([
   "health",

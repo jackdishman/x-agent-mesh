@@ -29,10 +29,11 @@ as $$
 declare
   v_user_a text := p_entry->>'user_a';
   v_user_b text := p_entry->>'user_b';
-  v_now timestamptz := coalesce(p_now, date_trunc('milliseconds', clock_timestamp()));
   v_exists boolean;
   v_count integer;
 begin
+  perform pg_advisory_xact_lock(hashtextextended('mesh_live_mutuals', 0));
+
   select exists(
     select 1 from mesh_live_mutuals where user_a = v_user_a and user_b = v_user_b
   ) into v_exists;
@@ -40,13 +41,15 @@ begin
   if not v_exists and p_max_entries > 0 then
     select count(*)::integer into v_count from mesh_live_mutuals;
     if v_count >= p_max_entries then
-      delete from mesh_live_mutuals where expires_at <= v_now;
-      select count(*)::integer into v_count from mesh_live_mutuals;
+      if p_now is not null then
+        delete from mesh_live_mutuals where expires_at <= p_now;
+        select count(*)::integer into v_count from mesh_live_mutuals;
+      end if;
       if v_count >= p_max_entries then
         delete from mesh_live_mutuals
          where (user_a, user_b) in (
            select user_a, user_b from mesh_live_mutuals
-            order by checked_at asc
+            order by checked_at asc, user_a asc, user_b asc
             limit greatest(1, v_count - p_max_entries + 1)
          );
       end if;

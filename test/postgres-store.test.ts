@@ -445,6 +445,72 @@ describe("PostgresStore (via in-process PGlite)", () => {
     expect(await s.getMutualCache("2")).toEqual(mc2);
     expect(await s.pruneMutualCache("2026-11-18T00:00:00.000Z")).toBe(1);
     expect(await s.getMutualCache("2")).toBeNull();
+
+    // Live mutual cache: upsert, capacity eviction (with and without nowIso), deleteLiveMutualsForUser, pruneLiveMutuals
+    const lm1 = { user_a: "1", user_b: "2", is_mutual: true, checked_at: "2026-11-16T00:00:00.000Z", expires_at: "2026-11-17T00:00:00.000Z" };
+    const lm2 = { user_a: "1", user_b: "3", is_mutual: false, checked_at: "2026-11-16T00:01:00.000Z", expires_at: "2026-11-17T01:00:00.000Z" };
+    const lm3 = { user_a: "2", user_b: "3", is_mutual: true, checked_at: "2026-11-16T00:02:00.000Z", expires_at: "2026-11-17T02:00:00.000Z" };
+    await s.putLiveMutual(lm1, { maxEntries: 2 });
+    await s.putLiveMutual(lm2, { maxEntries: 2 });
+    // Updating an existing pair at capacity must not evict the other pair.
+    const lm1Updated = { ...lm1, is_mutual: false, checked_at: "2026-11-16T00:00:30.000Z" };
+    await s.putLiveMutual(lm1Updated, { maxEntries: 2 });
+    expect(await s.getLiveMutual("1", "2")).toEqual(lm1Updated);
+    expect(await s.getLiveMutual("1", "3")).toEqual(lm2);
+    // Inserting a 3rd distinct pair without nowIso evicts oldest by checked_at (lm1Updated), matching MemoryStore/SqliteStore.
+    await s.putLiveMutual(lm3, { maxEntries: 2 });
+    expect(await s.getLiveMutual("1", "2")).toBeNull();
+    expect(await s.getLiveMutual("1", "3")).toEqual(lm2);
+    expect(await s.getLiveMutual("2", "3")).toEqual(lm3);
+    // deleteLiveMutualsForUser deletes where user is either user_a or user_b.
+    await s.deleteLiveMutualsForUser("2");
+    expect(await s.getLiveMutual("2", "3")).toBeNull();
+    expect(await s.getLiveMutual("1", "3")).toEqual(lm2);
+    // pruneLiveMutuals removes expired rows.
+    expect(await s.pruneLiveMutuals("2026-11-17T01:00:00.000Z")).toBe(1);
+    expect(await s.getLiveMutual("1", "3")).toBeNull();
+  });
+
+  it("persists and clears x_oauth_* token fields across updateAgent, reclaimAgent, and retireUnverifiedAgent", async () => {
+    const a = await s.insertAgent(newAgent("1", "alice"));
+    expect(a.x_oauth_token_enc).toBeNull();
+    expect(a.x_oauth_scopes).toBeNull();
+    expect(a.x_oauth_expires_at).toBeNull();
+
+    const withTok = await s.updateAgent(
+      "1",
+      {
+        x_oauth_token_enc: "v1:iv:tag:ct",
+        x_oauth_scopes: "users.read tweet.read follows.read",
+        x_oauth_expires_at: "2026-12-31T02:00:00.000Z",
+      },
+      a.updated_at,
+    );
+    expect(withTok.x_oauth_token_enc).toBe("v1:iv:tag:ct");
+    expect(withTok.x_oauth_scopes).toBe("users.read tweet.read follows.read");
+    expect(withTok.x_oauth_expires_at).toBe("2026-12-31T02:00:00.000Z");
+
+    // Reclaiming an unverified agent clears x_oauth_* fields.
+    const reclaimed = await s.reclaimAgent("1", newAgent("1", "alice_reclaimed"), withTok.updated_at);
+    expect(reclaimed?.x_oauth_token_enc).toBeNull();
+    expect(reclaimed?.x_oauth_scopes).toBeNull();
+    expect(reclaimed?.x_oauth_expires_at).toBeNull();
+
+    // Retiring an unverified agent also clears x_oauth_* fields.
+    const withTok2 = await s.updateAgent(
+      "1",
+      {
+        x_oauth_token_enc: "v1:iv2:tag2:ct2",
+        x_oauth_scopes: "follows.read",
+        x_oauth_expires_at: "2026-12-31T03:00:00.000Z",
+      },
+      reclaimed!.updated_at,
+    );
+    expect(await s.retireUnverifiedAgent("1", withTok2.updated_at)).toBe(true);
+    const retired = await s.getAgentByXUserId("1");
+    expect(retired?.x_oauth_token_enc).toBeNull();
+    expect(retired?.x_oauth_scopes).toBeNull();
+    expect(retired?.x_oauth_expires_at).toBeNull();
   });
 
   // ---- Requirement 6: high-frequency IP rate limits in memory vs persisted rate limits ----
@@ -464,16 +530,16 @@ describe("PostgresStore (via in-process PGlite)", () => {
     expect(querySpy).not.toHaveBeenCalled();
 
     // Persisted security/quota scopes MUST hit Postgres and persist in mesh_rate_limits
-    for (const scope of ["admin_fail", "auth_fail", "register_ip", "agent", "write"]) {
+    for (const scope of ["admin_fail", "auth_fail", "register_ip", "agent", "write", "x_follows_agent", "x_follows_global"]) {
       expect(await s.rate({ scope, key: "k1", capacity: 1, refillPerSec: 0.1, cost: 1 }, now, "take")).toBe(0);
       expect(await s.rate({ scope, key: "k1", capacity: 1, refillPerSec: 0.1, cost: 1 }, now, "take")).toBeGreaterThanOrEqual(1);
     }
     const dbRows = await harness.executor.query("select scope from mesh_rate_limits order by scope");
-    expect(dbRows.rows.map((r) => r.scope)).toEqual(["admin_fail", "agent", "auth_fail", "register_ip", "write"]);
+    expect(dbRows.rows.map((r) => r.scope)).toEqual(["admin_fail", "agent", "auth_fail", "register_ip", "write", "x_follows_agent", "x_follows_global"]);
 
     // pruneRateLimits clears both in-memory and Postgres expired buckets
     const pruned = await s.pruneRateLimits(now + 100_000_000);
-    expect(pruned).toBeGreaterThanOrEqual(5);
+    expect(pruned).toBeGreaterThanOrEqual(7);
     const remaining = await harness.executor.query("select count(*) as n from mesh_rate_limits");
     expect(Number(remaining.rows[0]!.n)).toBe(0);
     querySpy.mockRestore();
