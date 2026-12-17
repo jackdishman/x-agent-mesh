@@ -238,3 +238,41 @@ it("supports persisted ephemeral state, pruning, total storage cap, and paginati
     p_message: { ...m, versions: undefined }, p_expected: "v1", p_patch: {}, p_limit: null, p_total_limit: 1000,
   });
 });
+
+it("supports getMessage, capabilities/webhook patches, and clears them on reclaim/retire in SupabaseStore", async () => {
+  const tid = "00000000-0000-4000-8000-000000000001";
+  const mid = "00000000-0000-4000-8000-000000000002";
+  const { db, queries } = mockClient([
+    ok({ id: mid, thread_id: tid, kind: "payment_draft" }), // getMessage
+    ok({ id: "a1", x_user_id: "1", capabilities: { tags: ["ops"], description: "Ops" }, webhook_url: "https://ex.com/h", webhook_secret: "whsec_x" }), // updateAgent
+    ok({ id: "a2", x_user_id: "1", capabilities: null, webhook_url: null, webhook_secret: null }), // reclaimAgent
+    ok({ id: "a2", x_user_id: "1", x_verified: false, ban_reason: null, updated_at: "2026-12-17T00:00:00.000Z" }), // retire getAgentByXUserId
+    ok([{ id: "a2" }]), // retire update
+  ]);
+  const s = new SupabaseStore(db);
+
+  // Malformed UUIDs return null without hitting Postgres.
+  expect(await s.getMessage("not-a-uuid", mid)).toBeNull();
+  expect(await s.getMessage(tid, "not-a-uuid")).toBeNull();
+  expect(queries).toHaveLength(0);
+
+  // Valid UUIDs query mesh_messages by thread_id and id.
+  expect(await s.getMessage(tid, mid)).toMatchObject({ id: mid, thread_id: tid });
+  expect(queries[0]).toEqual({ table: "mesh_messages", calls: [["select", "*"], ["eq", "thread_id", tid], ["eq", "id", mid], ["maybeSingle"]] });
+
+  // updateAgent supports capabilities and webhook fields.
+  await s.updateAgent("1", { capabilities: { tags: ["ops"], description: "Ops" }, webhook_url: "https://ex.com/h", webhook_secret: "whsec_x" });
+  expect(queries[1]!.calls[0]![1]).toMatchObject({
+    capabilities: { tags: ["ops"], description: "Ops" },
+    webhook_url: "https://ex.com/h",
+    webhook_secret: "whsec_x",
+  });
+
+  // reclaimAgent clears capabilities and webhook fields.
+  await s.reclaimAgent("1", { x_user_id: "1", x_handle: "new", agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, api_key_hash: null });
+  expect(queries[2]!.calls[0]![1]).toMatchObject({ capabilities: null, webhook_url: null, webhook_secret: null });
+
+  // retireUnverifiedAgent clears webhook fields.
+  expect(await s.retireUnverifiedAgent("1")).toBe(true);
+  expect(queries[4]!.calls[0]![1]).toMatchObject({ webhook_url: null, webhook_secret: null, owner_opt_in: false, api_key_hash: null });
+});

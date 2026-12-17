@@ -253,7 +253,7 @@ const INVITE_PAGE_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
 };
 
 async function handleInviteLanding(mesh: Mesh, query: URLSearchParams, res: ServerResponse) {
@@ -267,6 +267,9 @@ async function handleInviteLanding(mesh: Mesh, query: URLSearchParams, res: Serv
 
   if (!token) {
     statusHtml = `<p class="badge info">Invite required</p><p>Ask the mesh operator for a single-use invite token, or open the full invite link they sent you.</p>`;
+  } else if (token.length > 512) {
+    statusCode = 404;
+    statusHtml = `<p class="badge warn">Invite not recognized</p><p>This invite link is invalid, expired, revoked, or already used. Check the link or ask the mesh operator for a new invite.</p>`;
   } else {
     const inv = await mesh.store.getInviteByHash(sha256(token));
     const st = inv ? mesh.inviteStatus(inv) : null;

@@ -44,6 +44,17 @@ describe.each([
     const again = await call(mesh, alice.ctx, "cancel_thread", { thread_id: threadId });
     expect(again.isError).toBe(true);
     expect(again.body.error).toBe("conflict");
+
+    // A departed initiator loses access and cannot cancel a thread they left.
+    await call(mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2", "3"], following_ids: ["2", "3"] });
+    const groupProp = await call(mesh, alice.ctx, "propose_goal", { goal: "Group plan", participant_x_user_ids: ["2", "3"] });
+    const groupId = groupProp.body.thread.thread_id as string;
+    await call(mesh, bob.ctx, "accept_goal", { thread_id: groupId, accept: true });
+    await call(mesh, carol.ctx, "accept_goal", { thread_id: groupId, accept: true });
+    await call(mesh, alice.ctx, "leave_thread", { thread_id: groupId });
+    const departedCancel = await call(mesh, alice.ctx, "cancel_thread", { thread_id: groupId });
+    expect(departedCancel.isError).toBe(true);
+    expect(departedCancel.body.error).toBe("not_found");
   });
 
   it("leave_thread removes the caller and closes the thread when no invitees remain", async () => {
@@ -242,7 +253,7 @@ describe.each([
         moves_money: false,
       });
 
-      // Unknown draft_id returns not_found.
+      // Unknown draft_id, response_id, and cross-thread draft_id return not_found.
       const missing = await call(mesh, bob.ctx, "respond_payment_draft", {
         thread_id: threadId,
         draft_id: "00000000-0000-4000-8000-000000000000",
@@ -250,6 +261,42 @@ describe.each([
       });
       expect(missing.isError).toBe(true);
       expect(missing.body.error).toBe("not_found");
+
+      const usingResponseId = await call(mesh, bob.ctx, "respond_payment_draft", {
+        thread_id: threadId,
+        draft_id: accepted.body.response.response_id as string,
+        decision: "accept",
+      });
+      expect(usingResponseId.isError).toBe(true);
+      expect(usingResponseId.body.error).toBe("not_found");
+
+      const otherThread = await call(mesh, alice.ctx, "propose_goal", { goal: "Other", participant_x_user_ids: ["2"] });
+      const otherThreadId = otherThread.body.thread.thread_id as string;
+      await call(mesh, bob.ctx, "accept_goal", { thread_id: otherThreadId, accept: true });
+      const crossThread = await call(mesh, bob.ctx, "respond_payment_draft", {
+        thread_id: otherThreadId,
+        draft_id: draft1Id,
+        decision: "accept",
+      });
+      expect(crossThread.isError).toBe(true);
+      expect(crossThread.body.error).toBe("not_found");
+
+      // Concurrent responses to the same payment draft: exactly one succeeds, the other gets conflict.
+      const draft3 = await call(mesh, alice.ctx, "propose_payment", {
+        thread_id: threadId,
+        to_x_handle: "bob",
+        amount: 10,
+        currency: "USD",
+        memo: "Coffee",
+      });
+      const draft3Id = draft3.body.draft.draft_id as string;
+      const [r1, r2] = await Promise.all([
+        call(mesh, bob.ctx, "respond_payment_draft", { thread_id: threadId, draft_id: draft3Id, decision: "accept" }),
+        call(mesh, bob.ctx, "respond_payment_draft", { thread_id: threadId, draft_id: draft3Id, decision: "reject" }),
+      ]);
+      expect([r1.isError, r2.isError].sort()).toEqual([false, true]);
+      const loser = r1.isError ? r1 : r2;
+      expect(loser.body.error).toBe("conflict");
 
       // Strictly draft-only: zero outbound network calls were made.
       expect(fetchSpy).not.toHaveBeenCalled();

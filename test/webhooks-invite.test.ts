@@ -1,8 +1,9 @@
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testConfig } from "../src/config.js";
 import { Mesh } from "../src/mesh.js";
 import { MemoryStore, SqliteStore } from "../src/store.js";
-import { isBlockedIp, signWebhookPayload, validateWebhookUrl, type LookupFn } from "../src/webhook.js";
+import { isBlockedIp, signWebhookPayload, validateWebhookUrl, type HttpsRequestFn, type LookupFn } from "../src/webhook.js";
 import { call, register } from "./helpers.js";
 import { closeServers, realFetch, serve } from "./http-helpers.js";
 
@@ -22,27 +23,43 @@ describe("webhook SSRF protection", () => {
       "172.16.0.1",
       "172.31.255.255",
       "192.0.2.1",
+      "192.88.99.1",
       "192.168.0.1",
       "198.18.0.1",
       "224.0.0.1",
       "255.255.255.255",
       "::",
       "::1",
+      "::127.0.0.1",
+      "::10.0.0.1",
+      "::ffff:0:127.0.0.1",
+      "100::1",
+      "2001:0::1",
+      "2001:2::1",
+      "2001:10::1",
+      "2001:20::1",
+      "2001:db8::1",
+      "2002:7f00:1::1",
+      "3fff::1",
+      "4000::1",
+      "8000::1",
       "fc00::1",
       "fd12:3456::1",
       "fe80::1",
+      "fec0::1",
       "ff02::1",
       "::ffff:127.0.0.1",
       "::ffff:169.254.169.254",
       "::ffff:10.0.0.1",
       "64:ff9b::10.0.0.1",
+      "64:ff9b:1::1",
       "not-an-ip",
     ];
     for (const ip of blocked) {
       expect(isBlockedIp(ip), ip).toBe(true);
     }
 
-    const allowed = ["93.184.216.34", "1.1.1.1", "8.8.8.8", "2606:2800:220:1:248:1893:25c8:1946"];
+    const allowed = ["93.184.216.34", "1.1.1.1", "8.8.8.8", "::ffff:93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"];
     for (const ip of allowed) {
       expect(isBlockedIp(ip), ip).toBe(false);
     }
@@ -57,10 +74,18 @@ describe("webhook SSRF protection", () => {
       "https://sub.localhost/hook",
       "https://printer.local/hook",
       "https://metadata.google.internal/hook",
+      "https://metadata/hook",
       "https://127.0.0.1/hook",
+      "https://127.1/hook",
+      "https://2130706433/hook",
+      "https://0x7f000001/hook",
+      "https://0177.0.0.1/hook",
       "https://169.254.169.254/latest/meta-data",
       "https://10.0.0.5/hook",
       "https://[::1]/hook",
+      "https://[::ffff:127.0.0.1]/hook",
+      "https://[::127.0.0.1]/hook",
+      "https://[2002:7f00:1::1]/hook",
       "https://[fe80::1]/hook",
       "https://example.com/hook\nfoo",
     ];
@@ -197,6 +222,111 @@ describe("opt-in webhooks end-to-end (mocked fetch & DNS)", () => {
     await mesh.webhooks.flush();
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
+
+  it("pins the validated IP in node:https socket lookup (single DNS query), ignores 3xx redirects, and never leaks secrets", async () => {
+    let lookupCalls = 0;
+    const pinnedLookup: LookupFn = async () => {
+      lookupCalls++;
+      return [{ address: "93.184.216.34", family: 4 }];
+    };
+
+    const seenRequests: Array<{
+      url: URL;
+      method: string;
+      hasSignal: boolean;
+      headers: Record<string, string>;
+      body: string;
+      singleIp: { address: string; family: number } | null;
+      allIps: Array<{ address: string; family: number }> | null;
+      resDestroyed: boolean;
+    }> = [];
+
+    const mockRequest = vi.fn((url: URL, options: any, cb: (res: any) => void) => {
+      const req = new EventEmitter() as any;
+      let singleIp: { address: string; family: number } | null = null;
+      let allIps: Array<{ address: string; family: number }> | null = null;
+      options.lookup("hooks.example.com", {}, (_err: null, address: string, family: number) => {
+        singleIp = { address, family };
+      });
+      options.lookup("hooks.example.com", { all: true }, (_err: null, list: Array<{ address: string; family: number }>) => {
+        allIps = list;
+      });
+      let body = "";
+      req.end = (chunk?: string) => {
+        if (chunk) body += chunk;
+        const res = {
+          statusCode: 302,
+          headers: { location: "https://127.0.0.1/admin" },
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+          },
+        };
+        cb(res);
+        seenRequests.push({
+          url,
+          method: options.method,
+          hasSignal: options.signal instanceof AbortSignal,
+          headers: options.headers,
+          body,
+          singleIp,
+          allIps,
+          resDestroyed: res.destroyed,
+        });
+      };
+      return req;
+    });
+
+    const logSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const mesh = new Mesh(new MemoryStore(), testConfig({ adminToken: "op-secret" }), Date.now, {
+        lookup: pinnedLookup,
+        request: mockRequest as unknown as HttpsRequestFn,
+        timeoutMs: 1500,
+      });
+
+      const invA = await mesh.mintInvite({ ip: "op", adminToken: "op-secret" }, {});
+      const invB = await mesh.mintInvite({ ip: "op", adminToken: "op-secret" }, {});
+      const alice = await register(mesh, "1", "alice", { invite_token: invA.invite_token });
+      const bob = await register(mesh, "2", "bob", { invite_token: invB.invite_token });
+      const hook = await call(mesh, bob.ctx, "set_webhook", { url: "https://hooks.example.com/mesh" });
+      expect(hook.isError).toBe(false);
+      const secret = hook.body.webhook_secret as string;
+      expect(lookupCalls).toBe(1); // once at registration
+
+      // Admin agent list and mutual discovery never contain the webhook secret.
+      const adminList = await mesh.listAgents({ ip: "op", adminToken: "op-secret" }, 50, 0);
+      expect(JSON.stringify(adminList)).not.toContain(secret);
+      const mutuals = await call(mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2"], following_ids: ["2"] });
+      expect(JSON.stringify(mutuals.body)).not.toContain(secret);
+
+      // Deliver a webhook: DNS resolved once, socket lookup pinned to validated IP, 302 not followed, response destroyed.
+      await call(mesh, alice.ctx, "propose_goal", { goal: "Pinned delivery", participant_x_user_ids: ["2"] });
+      await mesh.webhooks.flush();
+
+      expect(lookupCalls).toBe(2); // 1 at registration + 1 at delivery (zero extra lookups)
+      expect(seenRequests).toHaveLength(1); // 302 redirect NOT followed
+      const r = seenRequests[0]!;
+      expect(r.url.hostname).toBe("hooks.example.com"); // SNI / Host preserved
+      expect(r.method).toBe("POST");
+      expect(r.hasSignal).toBe(true);
+      expect(r.singleIp).toEqual({ address: "93.184.216.34", family: 4 });
+      expect(r.allIps).toEqual([{ address: "93.184.216.34", family: 4 }]);
+      expect(r.resDestroyed).toBe(true);
+      expect(r.headers["X-Mesh-Signature"]).toBe(signWebhookPayload(secret, r.headers["X-Mesh-Timestamp"]!, r.body));
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain(secret);
+
+      // Unlinking X clears webhook and prevents setting a new webhook until re-registered.
+      await call(mesh, bob.ctx, "unlink_x_verification", {});
+      const afterUnlink = await call(mesh, bob.ctx, "whoami", {});
+      expect(afterUnlink.body.webhook).toEqual({ configured: false, url: null });
+      const blockedSet = await call(mesh, bob.ctx, "set_webhook", { url: "https://hooks.example.com/mesh" });
+      expect(blockedSet.isError).toBe(true);
+      expect(blockedSet.body.error).toBe("forbidden");
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
 });
 
 describe("invite landing page (GET /invite)", () => {
@@ -216,6 +346,7 @@ describe("invite landing page (GET /invite)", () => {
     const res = await realFetch(`${base}/invite?token=${encodeURIComponent(minted.invite_token)}`);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(res.headers.get("content-security-policy")).toContain("form-action 'none'");
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
@@ -247,6 +378,11 @@ describe("invite landing page (GET /invite)", () => {
     expect(xssRes.status).toBe(404);
     const xssHtml = await xssRes.text();
     expect(xssHtml).not.toContain("<script>");
+
+    // Oversized token (> 512 chars) is rejected directly with 404 and not reflected.
+    const hugeRes = await realFetch(`${base}/invite?token=${"a".repeat(600)}`);
+    expect(hugeRes.status).toBe(404);
+    expect(await hugeRes.text()).not.toContain("a".repeat(100));
 
     // Without a token, shows general instructions (200).
     const bare = await realFetch(`${base}/invite`);

@@ -454,6 +454,9 @@ export class Mesh {
       await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: null, webhook_secret: null }, self.updated_at));
       return { webhook_url: null, disabled: true };
     }
+    if (!self.owner_opt_in) {
+      throw new MeshError("forbidden", "Register a handle before configuring a webhook.");
+    }
     let safeUrl: string;
     try {
       safeUrl = await this.webhooks.validateUrl(url);
@@ -981,7 +984,7 @@ export class Mesh {
     const { messageId, kind, body, needsHuman = false, cost, control } = input;
     const key = JSON.stringify([threadId, self.id, body.messageId]);
     const pending = this.pendingMessages.get(key);
-    if (pending) return pending;
+    if (pending) return pending.then((d) => ({ ...d, replayed: true }));
     const write = async () => {
       const id = randomUUID();
       const versions = { [self.x_user_id]: self.updated_at };
@@ -1147,6 +1150,9 @@ export class Mesh {
   async respondPaymentDraft(self: Agent, threadId: string, p: { draftId: string; decision: "accept" | "reject"; note?: string }) {
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Register a handle before responding to payment drafts.");
     await this.thread(self, threadId);
+    if (!UUID.test(p.draftId)) {
+      throw new MeshError("not_found", "No such payment draft in this thread.");
+    }
     const draftMsg = await this.store.getMessage(threadId, p.draftId);
     if (!draftMsg || draftMsg.kind !== "payment_draft") {
       throw new MeshError("not_found", "No such payment draft in this thread.");

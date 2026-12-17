@@ -876,6 +876,7 @@ export class SupabaseStore implements Store {
     return many<Thread>(await q.limit(limit));
   }
   async getMessage(threadId: string, id: string) {
+    if (!UUID_RE.test(threadId) || !UUID_RE.test(id)) return null;
     return one<StoredMessage>(await this.db.from("mesh_messages").select("*").eq("thread_id", threadId).eq("id", id).maybeSingle());
   }
   async getMessageById(threadId: string, sender: string, messageId: string) {
