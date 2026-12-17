@@ -10,6 +10,7 @@ import type {
   AgentPatch,
   AuditEntry,
   Invite,
+  LiveMutualEntry,
   MessageCursor,
   MessageOptions,
   MutualCacheEntry,
@@ -556,6 +557,9 @@ export class PostgresStore implements Store {
               owner_opt_in = false,
               webhook_url = null,
               webhook_secret = null,
+              x_oauth_token_enc = null,
+              x_oauth_scopes = null,
+              x_oauth_expires_at = null,
               updated_at = mesh_next_ts(updated_at)
         where x_user_id = $1
           and not x_verified
@@ -638,6 +642,30 @@ export class PostgresStore implements Store {
 
   async pruneMutualCache(beforeIso: string) {
     const res = await this.query("delete from mesh_mutual_cache where expires_at <= $1::timestamptz returning x_user_id", [beforeIso]);
+    return res.rows.length;
+  }
+
+  async putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }) {
+    await this.query(
+      "select mesh_put_live_mutual($1::jsonb, $2, $3::timestamptz)",
+      [JSON.stringify(entry), opts?.maxEntries ?? 50_000, opts?.nowIso ?? null],
+    );
+  }
+
+  async getLiveMutual(userA: string, userB: string) {
+    const res = await this.query(
+      "select user_a, user_b, is_mutual, checked_at, expires_at from mesh_live_mutuals where user_a = $1 and user_b = $2",
+      [userA, userB],
+    );
+    return liveMutual(res.rows[0]);
+  }
+
+  async deleteLiveMutualsForUser(xUserId: string) {
+    await this.query("delete from mesh_live_mutuals where user_a = $1 or user_b = $1", [xUserId]);
+  }
+
+  async pruneLiveMutuals(beforeIso: string) {
+    const res = await this.query("delete from mesh_live_mutuals where expires_at <= $1::timestamptz returning user_a", [beforeIso]);
     return res.rows.length;
   }
 
@@ -785,6 +813,9 @@ function agent(r: Row | undefined): Agent | null {
     owner_opt_in: toBool(r.owner_opt_in),
     opted_in_at: toIsoOrNull(r.opted_in_at),
     x_verified: toBool(r.x_verified),
+    x_oauth_token_enc: text(r.x_oauth_token_enc),
+    x_oauth_scopes: text(r.x_oauth_scopes),
+    x_oauth_expires_at: toIsoOrNull(r.x_oauth_expires_at),
     api_key_hash: text(r.api_key_hash),
     ban_reason: text(r.ban_reason),
     quota_bytes: r.quota_bytes === null || r.quota_bytes === undefined ? null : Number(r.quota_bytes),
@@ -897,6 +928,17 @@ function mutualCache(r: Row | undefined): MutualCacheEntry | null {
     agent_id: String(r.agent_id),
     ids: strArray(r.ids),
     updated_at: toIso(r.updated_at),
+    expires_at: toIso(r.expires_at),
+  };
+}
+
+function liveMutual(r: Row | undefined): LiveMutualEntry | null {
+  if (!r) return null;
+  return {
+    user_a: String(r.user_a),
+    user_b: String(r.user_b),
+    is_mutual: toBool(r.is_mutual),
+    checked_at: toIso(r.checked_at),
     expires_at: toIso(r.expires_at),
   };
 }

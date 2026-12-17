@@ -14,11 +14,12 @@
 //      updated if the account was renamed) and the ticket is spent.
 //
 // Short-lived X access tokens are stored encrypted at rest (AES-256-GCM) ONLY when the owner
-// grants `follows.read`, so the server can run live mutual-follow checks (GET /2/users/:id/following
-// and /followers). Tokens are never logged, never returned to callers, never refreshed (no
-// offline.access), scrubbed from SQLite snapshots, and cleared on unlink, ban, key revocation, or
-// 401 from X. This file is the only place the server talks to X, and it only reads identity and
-// follow relationships (never posts or writes on X).
+// grants `follows.read`, so the server can run live mutual-follow checks via user lookup
+// (GET /2/users/:id?user.fields=connection_status with the user-context token). Tokens are never
+// logged, never returned to callers, never refreshed (no offline.access), scrubbed from SQLite
+// snapshots, and cleared on unlink, ban, key revocation, or 401 from X. This file is the only
+// place the server talks to X, and it only reads identity and follow relationships (never posts
+// or writes on X).
 //
 // Tickets and pending sign-ins are persisted in the store, so restarts (including Fly
 // auto_stop_machines) do not drop in-flight verification links or OAuth sign-ins.
@@ -40,7 +41,6 @@ export const TICKET_TTL_MS = 15 * 60_000;
 export const STATE_TTL_MS = 10 * 60_000;
 const MAX_TICKETS = 10_000;
 const MAX_PENDING = 2_000;
-const MAX_FOLLOWS_PAGES = 10;
 const MAX_LIVE_MUTUAL_ENTRIES = 50_000;
 const MAX_FOLLOWS_BACKOFF_ENTRIES = 10_000;
 const DEFAULT_TOKEN_EXPIRES_IN_SEC = 7200;
@@ -64,8 +64,7 @@ export type LiveMutualFallbackReason =
   | "unauthorized"
   | "forbidden"
   | "rate_limited"
-  | "upstream_error"
-  | "truncated";
+  | "upstream_error";
 
 export type LiveMutualCheckResult =
   | { status: "mutual"; cached: boolean }
@@ -397,13 +396,14 @@ export class XAuth {
     return { id, username, accessToken, grantedScopes, expiresInSec };
   }
 
-  // ---- live mutual-follow check (X API v2 follows.read) ----
+  // ---- live mutual-follow check (X API v2 user.fields=connection_status) ----
 
   /**
    * Checks whether `self` and `targetXUserId` mutually follow each other on X, using a 24h cache
-   * first and then `self`'s encrypted OAuth access token (when `follows.read` was granted).
+   * first and then a single user lookup (`GET /2/users/:id?user.fields=connection_status`) with
+   * `self`'s encrypted user-context OAuth access token (when `follows.read` was granted).
    * Always returns `{ status: "fallback", reason }` instead of throwing when X is unreachable,
-   * rate-limited, or the token is missing/lacks scope/expired/revoked.
+   * rate-limited, returns an inconclusive response, or the token is missing/lacks scope/expired/revoked.
    */
   async checkMutualFollow(
     self: Agent,
@@ -438,27 +438,16 @@ export class XAuth {
       return { status: "fallback", reason: "no_token" };
     }
 
-    const following = await this.lookupFollowRelation(self, accessToken, "following", targetXUserId);
-    if (following.kind === "fallback") return { status: "fallback", reason: following.reason };
+    const result = await this.lookupConnectionStatus(self, accessToken, targetXUserId);
+    if (result.kind === "fallback") return { status: "fallback", reason: result.reason };
 
     const nowIso = new Date(t).toISOString();
     const expiresIso = new Date(t + this.cfg.mutualTtlMs).toISOString();
-    if (!following.found) {
-      await this.store.putLiveMutual(
-        { user_a: userA, user_b: userB, is_mutual: false, checked_at: nowIso, expires_at: expiresIso },
-        { maxEntries: MAX_LIVE_MUTUAL_ENTRIES, nowIso },
-      );
-      return { status: "not_mutual", cached: false };
-    }
-
-    const followers = await this.lookupFollowRelation(self, accessToken, "followers", targetXUserId);
-    if (followers.kind === "fallback") return { status: "fallback", reason: followers.reason };
-
     await this.store.putLiveMutual(
-      { user_a: userA, user_b: userB, is_mutual: followers.found, checked_at: nowIso, expires_at: expiresIso },
+      { user_a: userA, user_b: userB, is_mutual: result.isMutual, checked_at: nowIso, expires_at: expiresIso },
       { maxEntries: MAX_LIVE_MUTUAL_ENTRIES, nowIso },
     );
-    return { status: followers.found ? "mutual" : "not_mutual", cached: false };
+    return { status: result.isMutual ? "mutual" : "not_mutual", cached: false };
   }
 
   private isFollowsBackedOff(agentId: string, nowMs: number): boolean {
@@ -484,106 +473,87 @@ export class XAuth {
     this.followsBackoffUntil.set(agentId, Math.max(prev, untilMs));
   }
 
-  private async lookupFollowRelation(
+  private async lookupConnectionStatus(
     self: Agent,
     accessToken: string,
-    kind: "following" | "followers",
     targetXUserId: string,
-  ): Promise<{ kind: "ok"; found: boolean } | { kind: "fallback"; reason: LiveMutualFallbackReason }> {
-    let nextToken: string | undefined;
-    const seenTokens = new Set<string>();
-    for (let page = 0; page < MAX_FOLLOWS_PAGES; page++) {
-      const nowMs = this.now();
-      if (this.isFollowsBackedOff(self.id, nowMs)) {
-        return { kind: "fallback", reason: "rate_limited" };
-      }
-      const wait = Math.max(
-        await this.followsAgentLimiter.peek(self.id),
-        await this.followsGlobalLimiter.peek("global"),
-      );
-      if (wait > 0) return { kind: "fallback", reason: "rate_limited" };
-      if ((await this.followsAgentLimiter.take(self.id)) > 0) return { kind: "fallback", reason: "rate_limited" };
-      if ((await this.followsGlobalLimiter.take("global")) > 0) {
-        await this.followsAgentLimiter.refund(self.id, 1);
-        return { kind: "fallback", reason: "rate_limited" };
-      }
-
-      const params = new URLSearchParams({ max_results: "1000" });
-      if (nextToken) params.set("pagination_token", nextToken);
-      const followsUrl = `${X_USERS_URL}/${self.x_user_id}/${kind}?${params.toString()}`;
-
-      let res: Response;
-      try {
-        res = await fetch(followsUrl, {
-          headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-          redirect: "error",
-          signal: AbortSignal.timeout(FOLLOWS_FETCH_TIMEOUT_MS),
-        });
-      } catch (e) {
-        console.error(`[x-agent-mesh] X follows lookup failed: ${e instanceof Error && e.name === "TimeoutError" ? "TimeoutError" : "error"}`);
-        return { kind: "fallback", reason: "upstream_error" };
-      }
-
-      if (res.status === 401) {
-        console.error("[x-agent-mesh] X follows lookup answered HTTP 401");
-        // Clear revoked/expired token best-effort (guarded by updated_at) so we do not keep retrying it,
-        // and keep `self.updated_at` in sync so the fallback proposal does not trip stale_agent.
-        const cleared = await this.store
-          .updateAgent(self.x_user_id, { x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null }, self.updated_at)
-          .catch(() => null);
-        if (cleared) {
-          self.x_oauth_token_enc = null;
-          self.x_oauth_scopes = null;
-          self.x_oauth_expires_at = null;
-          self.updated_at = cleared.updated_at;
-        }
-        return { kind: "fallback", reason: "unauthorized" };
-      }
-      if (res.status === 403) {
-        console.error("[x-agent-mesh] X follows lookup answered HTTP 403");
-        return { kind: "fallback", reason: "forbidden" };
-      }
-      if (res.status === 429) {
-        console.error("[x-agent-mesh] X follows lookup answered HTTP 429");
-        const tNow = this.now();
-        const backoffMs = parseRetryAfterMs(res, tNow);
-        this.recordFollowsBackoff(self.id, tNow + backoffMs, tNow);
-        return { kind: "fallback", reason: "rate_limited" };
-      }
-      if (!res.ok) {
-        console.error(`[x-agent-mesh] X follows lookup answered HTTP ${res.status}`);
-        return { kind: "fallback", reason: "upstream_error" };
-      }
-
-      let body: { data?: unknown; meta?: { next_token?: unknown; result_count?: unknown }; errors?: unknown } | null;
-      try {
-        body = (await res.json()) as { data?: unknown; meta?: { next_token?: unknown; result_count?: unknown }; errors?: unknown } | null;
-      } catch {
-        return { kind: "fallback", reason: "upstream_error" };
-      }
-      if (!body || typeof body !== "object") return { kind: "fallback", reason: "upstream_error" };
-      if (Array.isArray(body.data)) {
-        for (const item of body.data) {
-          if (item && typeof item === "object" && (item as { id?: unknown }).id === targetXUserId) {
-            return { kind: "ok", found: true };
-          }
-        }
-      } else if (body.data === undefined && typeof body.meta?.result_count === "number" && body.meta.result_count === 0 && !Array.isArray(body.errors)) {
-        return { kind: "ok", found: false };
-      } else {
-        return { kind: "fallback", reason: "upstream_error" };
-      }
-      if (typeof body.meta?.next_token === "string" && body.meta.next_token !== "") {
-        if (seenTokens.has(body.meta.next_token)) {
-          return { kind: "fallback", reason: "upstream_error" };
-        }
-        seenTokens.add(body.meta.next_token);
-        nextToken = body.meta.next_token;
-        continue;
-      }
-      return { kind: "ok", found: false };
+  ): Promise<{ kind: "ok"; isMutual: boolean } | { kind: "fallback"; reason: LiveMutualFallbackReason }> {
+    const nowMs = this.now();
+    if (this.isFollowsBackedOff(self.id, nowMs)) {
+      return { kind: "fallback", reason: "rate_limited" };
     }
-    return { kind: "fallback", reason: "truncated" };
+    const wait = Math.max(
+      await this.followsAgentLimiter.peek(self.id),
+      await this.followsGlobalLimiter.peek("global"),
+    );
+    if (wait > 0) return { kind: "fallback", reason: "rate_limited" };
+    if ((await this.followsAgentLimiter.take(self.id)) > 0) return { kind: "fallback", reason: "rate_limited" };
+    if ((await this.followsGlobalLimiter.take("global")) > 0) {
+      await this.followsAgentLimiter.refund(self.id, 1);
+      return { kind: "fallback", reason: "rate_limited" };
+    }
+
+    const followsUrl = `${X_USERS_URL}/${encodeURIComponent(targetXUserId)}?user.fields=connection_status`;
+
+    let res: Response;
+    try {
+      res = await fetch(followsUrl, {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(FOLLOWS_FETCH_TIMEOUT_MS),
+      });
+    } catch (e) {
+      console.error(`[x-agent-mesh] X connection_status lookup failed: ${e instanceof Error && e.name === "TimeoutError" ? "TimeoutError" : "error"}`);
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+
+    if (res.status === 401) {
+      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 401");
+      // Clear revoked/expired token best-effort (guarded by updated_at) so we do not keep retrying it,
+      // and keep `self.updated_at` in sync so the fallback proposal does not trip stale_agent.
+      const cleared = await this.store
+        .updateAgent(self.x_user_id, { x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null }, self.updated_at)
+        .catch(() => null);
+      if (cleared) {
+        self.x_oauth_token_enc = null;
+        self.x_oauth_scopes = null;
+        self.x_oauth_expires_at = null;
+        self.updated_at = cleared.updated_at;
+      }
+      return { kind: "fallback", reason: "unauthorized" };
+    }
+    if (res.status === 403) {
+      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 403");
+      return { kind: "fallback", reason: "forbidden" };
+    }
+    if (res.status === 429) {
+      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 429");
+      const tNow = this.now();
+      const backoffMs = parseRetryAfterMs(res, tNow);
+      this.recordFollowsBackoff(self.id, tNow + backoffMs, tNow);
+      return { kind: "fallback", reason: "rate_limited" };
+    }
+    if (!res.ok) {
+      console.error(`[x-agent-mesh] X connection_status lookup answered HTTP ${res.status}`);
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+
+    let body: { data?: unknown; errors?: unknown } | null;
+    try {
+      body = (await res.json()) as { data?: unknown; errors?: unknown } | null;
+    } catch {
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+    if (!body || typeof body !== "object") return { kind: "fallback", reason: "upstream_error" };
+    if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+    const connectionStatus = (body.data as { connection_status?: unknown }).connection_status;
+    if (!Array.isArray(connectionStatus)) {
+      return { kind: "fallback", reason: "upstream_error" };
+    }
+    const isMutual = connectionStatus.includes("following") && connectionStatus.includes("followed_by");
+    return { kind: "ok", isMutual };
   }
 
   // ---- token encryption at rest (AES-256-GCM) ----

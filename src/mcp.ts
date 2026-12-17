@@ -201,7 +201,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "propose_goal",
-    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (as last given to list_mutual_agents within 24h, or pass follower_ids and following_ids here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept.",
+    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (verified live via a single X user.fields=connection_status lookup when available, cached 24h, or falling back to your cached mutual list from list_mutual_agents / follower_ids and following_ids passed here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept.",
     {
       goal: words(LIMITS.goal),
       participant_x_user_ids: z.array(xUserId).min(1).max(LIMITS.participants),

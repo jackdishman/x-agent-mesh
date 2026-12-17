@@ -32,15 +32,15 @@ describe("Neon migration runner (scripts/migrate-neon.mjs)", () => {
     const exec = createPGliteExecutor(db);
     try {
       const first = await applyNeonMigrations(exec);
-      expect(first.applied).toEqual(["0001_initial_schema.sql", "0002_functions.sql"]);
+      expect(first.applied).toEqual(["0001_initial_schema.sql", "0002_functions.sql", "0003_x_live_mutuals.sql"]);
       expect(first.skipped).toEqual([]);
 
       const second = await applyNeonMigrations(exec);
       expect(second.applied).toEqual([]);
-      expect(second.skipped).toEqual(["0001_initial_schema.sql", "0002_functions.sql"]);
+      expect(second.skipped).toEqual(["0001_initial_schema.sql", "0002_functions.sql", "0003_x_live_mutuals.sql"]);
 
       const tracked = await exec.query("select version from schema_migrations order by version");
-      expect(tracked.rows.map((r) => r.version)).toEqual(["0001_initial_schema.sql", "0002_functions.sql"]);
+      expect(tracked.rows.map((r) => r.version)).toEqual(["0001_initial_schema.sql", "0002_functions.sql", "0003_x_live_mutuals.sql"]);
     } finally {
       await db.close();
     }

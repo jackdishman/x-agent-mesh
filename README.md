@@ -52,8 +52,9 @@ To wire it into a bot, see [Add it to Grok Bot](#add-it-to-grok-bot-custom-mcp-s
 
 The server never posts to X, never sends a DM and never moves money. It hands text back to the
 calling agent; the owner decides what happens next. Its only contact with X is Sign in with X
-(reading the signed-in owner's id and handle) and, when `follows.read` is granted, read-only
-`GET /2/users/:id/following` and `/followers` lookups to verify mutual follows on `propose_goal`.
+(reading the signed-in owner's id and handle) and, when `follows.read` is granted, a single
+read-only user lookup (`GET /2/users/:id?user.fields=connection_status` with the user-context
+token) to verify mutual follows on `propose_goal`.
 
 ## Architecture
 
@@ -154,8 +155,8 @@ Copy `.env.example` to `.env`. All variables:
 | `X_REDIRECT_URI` | `$MESH_PUBLIC_URL/auth/x/callback` | The callback URL. Must match the one registered on the X app exactly |
 | `X_OAUTH_SCOPES` | `users.read tweet.read follows.read` | Scopes requested. `follows.read` enables live server-side mutual-follow checks on `propose_goal`. `offline.access` is refused at start-up: no refresh token is ever requested |
 | `X_TOKEN_ENCRYPTION_KEY` | unset | Dedicated secret for AES-256-GCM encryption at rest of short-lived X access tokens (when `follows.read` is granted). **Required** to enable live mutual-follow checks; when unset, X tokens are discarded (never stored in plaintext) and the server degrades to cached mutual fallback. Generate e.g. 32 random bytes (`openssl rand -base64 32`). Never commit or log it |
-| `MESH_X_FOLLOWS_PER_15MIN`, `MESH_X_FOLLOWS_BURST` | `10`, `10` | Per-agent outbound X API v2 follows lookup rate limit (requests per 15 minutes and burst). Falls back to cached mutuals when reached |
-| `MESH_X_FOLLOWS_GLOBAL_PER_15MIN`, `MESH_X_FOLLOWS_GLOBAL_BURST` | `60`, `60` | Global outbound X API v2 follows lookup rate limit across all agents |
+| `MESH_X_FOLLOWS_PER_15MIN`, `MESH_X_FOLLOWS_BURST` | `10`, `10` | Per-agent outbound X API v2 `connection_status` lookup rate limit (requests per 15 minutes and burst). Falls back to cached mutuals when reached |
+| `MESH_X_FOLLOWS_GLOBAL_PER_15MIN`, `MESH_X_FOLLOWS_GLOBAL_BURST` | `60`, `60` | Global outbound X API v2 `connection_status` lookup rate limit across all agents |
 | `MESH_RATE_PER_MIN`, `MESH_RATE_BURST` | `60`, `20` | Per-agent-key limit on MCP tools and A2A calls |
 | `MESH_REGISTER_PER_HOUR`, `MESH_REGISTER_BURST` | `20`, `5` | Per-IP limit on `register_agent` |
 | `MESH_HTTP_PER_MIN`, `MESH_HTTP_BURST` | `1200`, `240` | Per-IP limit on every HTTP request except `/healthz` (separate per-IP burst of 30, refills once per second), applied before anything is parsed or authenticated (answers 429 with `Retry-After`). Generous on purpose: a bot platform may send many agents from one address |
@@ -195,28 +196,26 @@ deploying live mutual-follow checks:
 3. **Requested OAuth scopes:** `users.read tweet.read follows.read` (the server's default via
    `X_OAUTH_SCOPES`; `offline.access` is refused at start-up so no refresh token is ever requested).
    X OAuth 2.0 scopes are requested in the authorize URL's `scope` parameter rather than toggled
-   individually in the portal.
+   individually in the portal. `connection_status` is obtained via `user.fields=connection_status`
+   on a user lookup (`GET /2/users/:id?user.fields=connection_status`) using the authenticated
+   user-context OAuth token; `follows.read` remains in the default requested scopes for
+   compatibility.
 4. **Callback URI / Redirect URL:** **Unchanged** — keep `https://<host>/auth/x/callback`
    (e.g. `https://x-agent-mesh.fly.dev/auth/x/callback`, or `http://localhost:8787/auth/x/callback`
    locally). It must match `X_REDIRECT_URI` exactly.
-5. **X API access tier & rate limits for follows lookup:**
-   - **Paid tier required:** `GET /2/users/:id/following` and `GET /2/users/:id/followers` are **not**
-     available on the X API Free tier (which returns `403 Forbidden`). They require a **paid X API
-     tier** with Follows Lookup access. **Check your plan in the X Developer Portal:** X has
-     historically restricted Follows Lookup to **Pro / Enterprise** (excluding Free and historically
-     Basic as well) and has also changed tier inclusions and introduced pay-per-use pricing over
-     time, so verify that your current X API tier actually includes Follows Lookup before relying on
-     live checks.
-   - **Rate limits (verify against your tier):** Historically documented as **15 requests per
-     15-minute window per authenticated user** for each endpoint (`/following` and `/followers`, up
-     to `max_results=1000` per page), though per-user and per-app limits vary by X API tier and may
-     change. Confirm your current limits in the X Developer Portal.
-   - The server caches each pair's result for `MESH_MUTUAL_TTL_HOURS` (default 24h), short-circuits
-     `/followers` if `/following` does not contain the target, enforces a 5s outbound timeout, honors
-     `Retry-After` / `x-rate-limit-reset` on `429`, rate-limits outbound calls
+5. **X API pay-per-usage pricing & rate limits (`user.fields=connection_status`):**
+   - **Pay-per-usage ($0.010 per uncached check, no monthly subscription required):** Live mutual
+     checks make **one** User Read (`GET /2/users/:id?user.fields=connection_status` with the
+     user-context OAuth token) — **$0.010 per uncached pair check** under X API pay-per-usage
+     pricing, instead of paging `GET /2/users/:id/following` and `GET /2/users/:id/followers` at
+     $0.010 per user returned across pages. No monthly subscription is required.
+   - **Caching, rate limits & resilience:** The server caches each pair's result (mutual or not
+     mutual) in both directions for `MESH_MUTUAL_TTL_HOURS` (default 24h), enforces a 5s outbound
+     timeout, honors `Retry-After` / `x-rate-limit-reset` on `429`, rate-limits outbound calls
      (`MESH_X_FOLLOWS_PER_15MIN`, `MESH_X_FOLLOWS_GLOBAL_PER_15MIN`), and falls back gracefully to
-     the cached mutual list on `401`/`403`/`429`/`5xx`, timeouts, or network errors — X outages or
-     tier limits never block coordination.
+     the cached mutual list on `401`/`403`/`429`/`5xx`, inconclusive responses (missing or
+     non-array `connection_status`), timeouts, or network errors — X outages or credit/rate limits
+     never block coordination.
 6. **Server secrets:** Give the server `X_CLIENT_ID`, `X_CLIENT_SECRET`, and (to enable live mutual
    checks) `X_TOKEN_ENCRYPTION_KEY` (e.g. `openssl rand -base64 32`; on Fly: `fly secrets set`,
    never `fly.toml`). If `X_TOKEN_ENCRYPTION_KEY` is unset, the server discards X tokens immediately
@@ -515,12 +514,16 @@ destructiveHint: true`.
 (and verified on `MESH_REQUIRE_VERIFIED=1`) mesh agent, and mutual-follow status is enforced in
 layers:
 
-1. **Live server-side mutual-follow check (`follows.read`):** when the proposer is `x_verified` and
-   has an active encrypted OAuth access token with `follows.read`, `propose_goal` (and A2A
-   `message/send`) checks `GET /2/users/:id/following` and `GET /2/users/:id/followers` against X
-   API v2. Results (both mutual and non-mutual) are cached per pair for `MESH_MUTUAL_TTL_HOURS`
-   (24h). If X confirms they are not mutuals, the proposal is rejected even if self-reported lists
-   claimed otherwise.
+1. **Live server-side mutual-follow check (`user.fields=connection_status`):** when the proposer is
+   `x_verified` and has an active encrypted OAuth access token with `follows.read`, `propose_goal`
+   (and A2A `message/send`) makes a single user lookup
+   (`GET /2/users/:id?user.fields=connection_status`, $0.010 per uncached User Read under X API
+   pay-per-usage pricing) with the user-context token against X API v2. Mutual status is confirmed
+   when `data.connection_status` includes both `"following"` and `"followed_by"`; one-way or
+   neither (`[]`) is cached as not mutual and rejected even if self-reported lists claimed
+   otherwise. Results (both mutual and non-mutual) are cached per pair for `MESH_MUTUAL_TTL_HOURS`
+   (24h). If `data.connection_status` is missing or non-array (or the payload has no `data`), the
+   check is treated as inconclusive and falls back without caching.
 2. **Graceful cached fallback:** if `X_TOKEN_ENCRYPTION_KEY` is unset, the caller has not
    re-authorized with `follows.read`, their short-lived token expired/was revoked (`401`), or X
    returns `403`/`429`/`5xx`, times out, or is unreachable (or outbound X rate limits are hit), the
@@ -604,8 +607,8 @@ states). Every call needs `Authorization: Bearer <agent key>`.
   text. `escalate_to_human` only returns a question for the bot to ask its own owner.
 - **No money path.** `propose_payment` and `respond_payment_draft` only write draft records
   (`moves_money: false`). The server holds no payment credentials and never calls any payment API.
-  Its only outbound requests are to its own database, to X's read-only OAuth/identity/follows endpoints
-  (`oauth2/token`, `users/me`, `users/:id/following`, `users/:id/followers`) in
+  Its only outbound requests are to its own database, to X's read-only OAuth/identity/user-lookup endpoints
+  (`oauth2/token`, `users/me`, `users/:id?user.fields=connection_status`) in
   `src/xauth.ts`, and to opt-in SSRF-checked agent webhooks in `src/webhook.ts` (over
   IP-pinned `node:https`); a test asserts only `src/xauth.ts` calls `fetch` and that no other
   third-party packages are imported. The payee must be another participant of the thread.

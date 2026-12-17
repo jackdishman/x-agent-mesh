@@ -61,6 +61,7 @@ export async function createPGliteHarness(opts?: PostgresStoreOptions): Promise<
           mesh_verify_tickets,
           mesh_oauth_states,
           mesh_mutual_cache,
+          mesh_live_mutuals,
           mesh_rate_limits
          restart identity cascade`,
       );
