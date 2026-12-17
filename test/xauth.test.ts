@@ -85,12 +85,12 @@ async function verify(s: Awaited<ReturnType<typeof setup>>, verifyUrl: string) {
 describe("config and availability", () => {
   it("is configured only when both the client id and secret are set; the redirect URI defaults to the public URL", () => {
     const off = loadConfig({ MESH_PUBLIC_URL: "https://m.example/" });
-    expect(off.xOAuth).toEqual({ clientId: "", clientSecret: "", redirectUri: "https://m.example/auth/x/callback", scopes: "users.read tweet.read" });
+    expect(off.xOAuth).toEqual({ clientId: "", clientSecret: "", redirectUri: "https://m.example/auth/x/callback", scopes: "users.read tweet.read follows.read", tokenEncryptionKey: "" });
     expect(newMesh({ xOAuth: off.xOAuth }).xauth.configured).toBe(false);
     expect(newMesh({ xOAuth: loadConfig({ X_CLIENT_ID: "id" }).xOAuth }).xauth.configured).toBe(false);
     expect(newMesh({ xOAuth: loadConfig({ X_CLIENT_SECRET: "s" }).xOAuth }).xauth.configured).toBe(false);
     const on = loadConfig({ X_CLIENT_ID: "id", X_CLIENT_SECRET: "s", X_REDIRECT_URI: "https://other.example/cb", X_OAUTH_SCOPES: " users.read   tweet.read " });
-    expect(on.xOAuth).toEqual({ clientId: "id", clientSecret: "s", redirectUri: "https://other.example/cb", scopes: "users.read tweet.read" });
+    expect(on.xOAuth).toEqual({ clientId: "id", clientSecret: "s", redirectUri: "https://other.example/cb", scopes: "users.read tweet.read", tokenEncryptionKey: "" });
     expect(newMesh({ xOAuth: on.xOAuth }).xauth.configured).toBe(true);
     expect(() => loadConfig({ X_OAUTH_SCOPES: "users.read offline.access" })).toThrow(/offline\.access/);
   });

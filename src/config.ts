@@ -8,14 +8,16 @@ export interface BucketConfig {
   refillPerSec: number;
 }
 
-/** The X OAuth 2.0 app (a confidential "Web App" client). `clientSecret` is a secret: never log it. */
+/** The X OAuth 2.0 app (a confidential "Web App" client). `clientSecret` and `tokenEncryptionKey` are secrets: never log them. */
 export interface XOAuthConfig {
   clientId: string;
   clientSecret: string;
   /** Must match a callback URL registered on the X app exactly. */
   redirectUri: string;
-  /** Space-separated. No offline.access: the mesh discards X tokens and never acts on X. */
+  /** Space-separated. Includes follows.read for live mutual-follow checks; offline.access is refused (no refresh tokens). */
   scopes: string;
+  /** Optional dedicated secret for encrypting stored X access tokens at rest (AES-256-GCM). Falls back to HMAC-SHA256(clientSecret). */
+  tokenEncryptionKey?: string;
 }
 
 /** Sign in with X is on only when both the client id and the client secret are set. */
@@ -91,7 +93,11 @@ export interface MeshConfig {
    * invites. Empty = registration is open and admin routes are disabled. Never log it.
    */
   adminToken: string;
-  /** X_CLIENT_ID, X_CLIENT_SECRET, X_REDIRECT_URI, X_OAUTH_SCOPES. */
+  /** Per-agent outbound X API v2 follows lookup rate limit (X Basic/Pro allows 15 req / 15 min per user). */
+  xFollowsRate: BucketConfig;
+  /** Global outbound X API v2 follows lookup rate limit across all agents. */
+  xFollowsGlobalRate: BucketConfig;
+  /** X_CLIENT_ID, X_CLIENT_SECRET, X_REDIRECT_URI, X_OAUTH_SCOPES, X_TOKEN_ENCRYPTION_KEY. */
   xOAuth: XOAuthConfig;
 }
 
@@ -212,9 +218,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
   // 0 turns the quota off; anything else is at least one maximal message.
   const quotaRaw = (env.MESH_AGENT_QUOTA_KB ?? "").trim();
   const agentQuotaBytes = /^0+(\.0+)?$/.test(quotaRaw) ? 0 : Math.max(LIMITS.minWriteBurstBytes, Math.floor(num(env, "MESH_AGENT_QUOTA_KB", LIMITS.agentQuotaKb) * 1024));
-  const scopes = (env.X_OAUTH_SCOPES || "users.read tweet.read").trim().split(/\s+/).join(" ");
+  const scopes = (env.X_OAUTH_SCOPES || "users.read tweet.read follows.read").trim().split(/\s+/).join(" ");
   if (scopes.split(" ").includes("offline.access")) {
-    throw new Error("X_OAUTH_SCOPES must not include offline.access: the mesh discards X tokens and never needs a refresh token.");
+    throw new Error("X_OAUTH_SCOPES must not include offline.access: the mesh only stores short-lived access tokens and never requests a refresh token.");
   }
   const totalStorageCapBytes = Math.floor(nonNegNum(env, "MESH_TOTAL_STORAGE_CAP_BYTES", 0));
   if (totalStorageCapBytes > Number.MAX_SAFE_INTEGER) {
@@ -257,11 +263,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
     mutualTtlMs: num(env, "MESH_MUTUAL_TTL_HOURS", 24) * 3_600_000,
     trustProxy: env.MESH_TRUST_PROXY === "fly" ? "fly" : env.MESH_TRUST_PROXY === "1",
     adminToken,
+    xFollowsRate: {
+      capacity: num(env, "MESH_X_FOLLOWS_BURST", 10),
+      refillPerSec: num(env, "MESH_X_FOLLOWS_PER_15MIN", 10) / 900,
+    },
+    xFollowsGlobalRate: {
+      capacity: num(env, "MESH_X_FOLLOWS_GLOBAL_BURST", 60),
+      refillPerSec: num(env, "MESH_X_FOLLOWS_GLOBAL_PER_15MIN", 60) / 900,
+    },
     xOAuth: {
       clientId: (env.X_CLIENT_ID ?? "").trim(),
       clientSecret: (env.X_CLIENT_SECRET ?? "").trim(),
       redirectUri,
       scopes,
+      tokenEncryptionKey: (env.X_TOKEN_ENCRYPTION_KEY ?? "").trim(),
     },
   };
 }
@@ -286,7 +301,9 @@ export function testConfig(over: Partial<MeshConfig> = {}): MeshConfig {
     mutualTtlMs: 24 * 3_600_000,
     trustProxy: false,
     adminToken: "",
-    xOAuth: { clientId: "", clientSecret: "", redirectUri: "https://mesh.test/auth/x/callback", scopes: "users.read tweet.read" },
+    xFollowsRate: { capacity: 1000, refillPerSec: 1000 },
+    xFollowsGlobalRate: { capacity: 10_000, refillPerSec: 10_000 },
+    xOAuth: { clientId: "", clientSecret: "", redirectUri: "https://mesh.test/auth/x/callback", scopes: "users.read tweet.read follows.read", tokenEncryptionKey: "" },
     ...over,
   };
 }

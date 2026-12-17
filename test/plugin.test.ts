@@ -95,8 +95,8 @@ describe("plugin files", () => {
       if (f !== "xauth.ts") expect(src, f).not.toMatch(/\bfetch\(/);
     }
     const xauth = readFileSync(join(dir, "xauth.ts"), "utf8");
-    expect([...xauth.matchAll(/\bfetch\((\w+)/g)].map((m) => m[1])).toEqual(["X_TOKEN_URL", "X_ME_URL"]);
-    expect([...xauth.matchAll(/"(https?:\/\/[^"]+)"/g)].map((m) => m[1])).toEqual(["https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me"]);
+    expect([...xauth.matchAll(/\bfetch\((\w+)/g)].map((m) => m[1])).toEqual(["X_TOKEN_URL", "X_ME_URL", "followsUrl"]);
+    expect([...xauth.matchAll(/"(https?:\/\/[^"]+)"/g)].map((m) => m[1])).toEqual(["https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me", "https://api.x.com/2/users"]);
     expect(xauth).not.toMatch(/offline\.access"|refresh_token/);
   });
 

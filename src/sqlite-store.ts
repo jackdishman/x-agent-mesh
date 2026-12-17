@@ -6,7 +6,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { DEFAULT_MAX_KEYS, stepBucket, type RateMode, type RateRequest } from "./ratelimit.js";
-import { participation, threadState, type AgentCapabilities, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
+import { participation, threadState, type AgentCapabilities, type LiveMutualEntry, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
 import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, validateSnapshotDir, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
@@ -123,6 +123,16 @@ create table if not exists mesh_mutual_cache (
   expires_at text not null
 );
 create index if not exists mesh_mutual_cache_expires_idx on mesh_mutual_cache (expires_at);
+create table if not exists mesh_live_mutuals (
+  user_a text not null,
+  user_b text not null,
+  is_mutual integer not null check (is_mutual in (0, 1)),
+  checked_at text not null,
+  expires_at text not null,
+  primary key (user_a, user_b)
+) without rowid;
+create index if not exists mesh_live_mutuals_expires_idx on mesh_live_mutuals (expires_at);
+create index if not exists mesh_live_mutuals_user_b_idx on mesh_live_mutuals (user_b);
 create table if not exists mesh_rate_limits (
   scope text not null,
   key text not null,
@@ -249,6 +259,9 @@ export class SqliteStore implements Store {
       if (!columns.includes("capabilities")) this.db.exec("alter table mesh_agents add column capabilities text check (capabilities is null or json_valid(capabilities))");
       if (!columns.includes("webhook_url")) this.db.exec("alter table mesh_agents add column webhook_url text");
       if (!columns.includes("webhook_secret")) this.db.exec("alter table mesh_agents add column webhook_secret text");
+      if (!columns.includes("x_oauth_token_enc")) this.db.exec("alter table mesh_agents add column x_oauth_token_enc text");
+      if (!columns.includes("x_oauth_scopes")) this.db.exec("alter table mesh_agents add column x_oauth_scopes text");
+      if (!columns.includes("x_oauth_expires_at")) this.db.exec("alter table mesh_agents add column x_oauth_expires_at text");
     });
     this.tx(() => {
       const columns = this.all("pragma table_info(mesh_threads)").map((r) => r.name);
@@ -595,7 +608,7 @@ export class SqliteStore implements Store {
   async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string, registration?: RegistrationOptions) {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
-    for (const col of ["x_handle", "agent_card_url", "display_name", "capabilities", "webhook_url", "webhook_secret", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified", "created_at", "ban_reason", "quota_bytes"] as const) {
+    for (const col of ["x_handle", "agent_card_url", "display_name", "capabilities", "webhook_url", "webhook_secret", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified", "x_oauth_token_enc", "x_oauth_scopes", "x_oauth_expires_at", "created_at", "ban_reason", "quota_bytes"] as const) {
       const v = patch[col];
       if (v === undefined) continue;
       sets.push(`${col} = ?`);
@@ -803,7 +816,7 @@ export class SqliteStore implements Store {
       const at = this.stamp(String(old.updated_at));
       // A new id: verification links issued for the old registration no longer match it.
       return agent(this.must(
-        "update mesh_agents set id = ?, x_handle = ?, agent_card_url = ?, display_name = ?, capabilities = null, webhook_url = null, webhook_secret = null, owner_opt_in = ?, opted_in_at = ?, api_key_hash = ?, created_at = ?, updated_at = ? where x_user_id = ? returning *",
+        "update mesh_agents set id = ?, x_handle = ?, agent_card_url = ?, display_name = ?, capabilities = null, webhook_url = null, webhook_secret = null, x_oauth_token_enc = null, x_oauth_scopes = null, x_oauth_expires_at = null, owner_opt_in = ?, opted_in_at = ?, api_key_hash = ?, created_at = ?, updated_at = ? where x_user_id = ? returning *",
         randomUUID(), a.x_handle, a.agent_card_url, a.display_name, a.owner_opt_in ? 1 : 0, a.opted_in_at, a.api_key_hash, at, at, xUserId,
       ))!;
     });
@@ -814,7 +827,7 @@ export class SqliteStore implements Store {
   private retire(xUserId: string, ifUpdatedAt?: string) {
     const old = this.get("select id, updated_at from mesh_agents where x_user_id = ? and x_verified = 0 and ban_reason is null", xUserId);
     if (!old || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
-    this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, webhook_url = null, webhook_secret = null, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(String(old.updated_at)), xUserId);
+    this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, webhook_url = null, webhook_secret = null, x_oauth_token_enc = null, x_oauth_scopes = null, x_oauth_expires_at = null, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(String(old.updated_at)), xUserId);
     return true;
   }
 
@@ -923,6 +936,43 @@ export class SqliteStore implements Store {
   }
   async pruneMutualCache(beforeIso: string) {
     return Number(this.run(() => this.db.prepare("delete from mesh_mutual_cache where expires_at <= ?").run(beforeIso)).changes);
+  }
+
+  async putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }) {
+    this.tx(() => {
+      const max = opts?.maxEntries ?? 50_000;
+      const exists = this.get("select 1 from mesh_live_mutuals where user_a = ? and user_b = ?", entry.user_a, entry.user_b);
+      if (!exists) {
+        let count = Number(this.must("select count(*) as n from mesh_live_mutuals").n);
+        if (count >= max) {
+          if (opts?.nowIso) {
+            this.db.prepare("delete from mesh_live_mutuals where expires_at <= ?").run(opts.nowIso);
+            count = Number(this.must("select count(*) as n from mesh_live_mutuals").n);
+          }
+          if (count >= max) {
+            this.db.prepare(
+              `delete from mesh_live_mutuals where (user_a, user_b) in (
+                 select user_a, user_b from mesh_live_mutuals order by checked_at asc limit ?
+               )`,
+            ).run(count - max + 1);
+          }
+        }
+      }
+      this.db.prepare(
+        `insert into mesh_live_mutuals (user_a, user_b, is_mutual, checked_at, expires_at)
+         values (?, ?, ?, ?, ?)
+         on conflict (user_a, user_b) do update set is_mutual = excluded.is_mutual, checked_at = excluded.checked_at, expires_at = excluded.expires_at`,
+      ).run(entry.user_a, entry.user_b, entry.is_mutual ? 1 : 0, entry.checked_at, entry.expires_at);
+    });
+  }
+  async getLiveMutual(userA: string, userB: string) {
+    return liveMutual(this.get("select * from mesh_live_mutuals where user_a = ? and user_b = ?", userA, userB));
+  }
+  async deleteLiveMutualsForUser(xUserId: string) {
+    this.run(() => this.db.prepare("delete from mesh_live_mutuals where user_a = ? or user_b = ?").run(xUserId, xUserId));
+  }
+  async pruneLiveMutuals(beforeIso: string) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_live_mutuals where expires_at <= ?").run(beforeIso)).changes);
   }
 
   async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {
@@ -1037,7 +1087,7 @@ export class SqliteStore implements Store {
       const { DatabaseSync } = loadSqlite();
       const snapDb = new DatabaseSync(tmpPath);
       try {
-        snapDb.exec("pragma journal_mode = DELETE; pragma secure_delete = ON; delete from mesh_oauth_states; delete from mesh_verify_tickets; vacuum;");
+        snapDb.exec("pragma journal_mode = DELETE; pragma secure_delete = ON; delete from mesh_oauth_states; delete from mesh_verify_tickets; update mesh_agents set x_oauth_token_enc = null, x_oauth_scopes = null, x_oauth_expires_at = null; vacuum;");
       } finally {
         snapDb.close();
       }
@@ -1112,6 +1162,9 @@ function agent(r: Row | undefined): Agent | null {
     owner_opt_in: Boolean(r.owner_opt_in),
     opted_in_at: text(r.opted_in_at),
     x_verified: Boolean(r.x_verified),
+    x_oauth_token_enc: text(r.x_oauth_token_enc),
+    x_oauth_scopes: text(r.x_oauth_scopes),
+    x_oauth_expires_at: text(r.x_oauth_expires_at),
     api_key_hash: text(r.api_key_hash),
     ban_reason: text(r.ban_reason),
     quota_bytes: r.quota_bytes == null ? null : Number(r.quota_bytes),
@@ -1181,6 +1234,16 @@ function mutualCache(r: Row | undefined): MutualCacheEntry | null {
     agent_id: String(r.agent_id),
     ids: JSON.parse(String(r.ids)) as string[],
     updated_at: String(r.updated_at),
+    expires_at: String(r.expires_at),
+  };
+}
+function liveMutual(r: Row | undefined): LiveMutualEntry | null {
+  if (!r) return null;
+  return {
+    user_a: String(r.user_a),
+    user_b: String(r.user_b),
+    is_mutual: Boolean(r.is_mutual),
+    checked_at: String(r.checked_at),
     expires_at: String(r.expires_at),
   };
 }

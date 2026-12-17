@@ -30,6 +30,12 @@ export interface Agent {
   owner_opt_in: boolean;
   opted_in_at: string | null;
   x_verified: boolean;
+  /** AES-256-GCM encrypted short-lived X OAuth 2.0 access token (only stored when follows.read is granted). Never logged or returned. */
+  x_oauth_token_enc: string | null;
+  /** Space-separated X OAuth scopes granted for the stored token. */
+  x_oauth_scopes: string | null;
+  /** ISO-8601 UTC timestamp when the stored X OAuth access token expires. */
+  x_oauth_expires_at: string | null;
   api_key_hash: string | null;
   ban_reason: string | null;
   quota_bytes: number | null;
@@ -81,8 +87,8 @@ export interface StoredMessage {
 }
 
 export type NewAgent = Pick<Agent, "x_user_id" | "x_handle" | "agent_card_url" | "display_name" | "owner_opt_in" | "opted_in_at" | "api_key_hash">;
-/** `x_verified` is set only by the X OAuth callback (src/xauth.ts) and cleared when a verified agent changes its handle. */
-export type AgentPatch = Partial<Pick<Agent, "x_handle" | "agent_card_url" | "display_name" | "capabilities" | "webhook_url" | "webhook_secret" | "owner_opt_in" | "opted_in_at" | "api_key_hash" | "x_verified" | "created_at" | "ban_reason" | "quota_bytes">>;
+/** `x_verified` and X OAuth token fields are set only by the X OAuth callback (src/xauth.ts) and cleared on handle change, unlink, ban, or token revocation. */
+export type AgentPatch = Partial<Pick<Agent, "x_handle" | "agent_card_url" | "display_name" | "capabilities" | "webhook_url" | "webhook_secret" | "owner_opt_in" | "opted_in_at" | "api_key_hash" | "x_verified" | "x_oauth_token_enc" | "x_oauth_scopes" | "x_oauth_expires_at" | "created_at" | "ban_reason" | "quota_bytes">>;
 export type NewThread = Pick<Thread, "goal" | "proposer_x_user_id" | "participants" | "accepted_by" | "status">;
 export type ThreadPatch = Partial<Pick<Thread, "accepted_by" | "declined_by" | "left_by" | "status">>;
 export type ThreadState = Pick<Thread, "status" | "accepted_by" | "declined_by" | "left_by" | "updated_at">;
@@ -145,6 +151,15 @@ export interface MutualCacheEntry {
   agent_id: string;
   ids: string[];
   updated_at: string;
+  expires_at: string;
+}
+
+/** Cached result of a live X API v2 mutual-follow check for a canonicalized pair (user_a < user_b). */
+export interface LiveMutualEntry {
+  user_a: string;
+  user_b: string;
+  is_mutual: boolean;
+  checked_at: string;
   expires_at: string;
 }
 
@@ -234,6 +249,9 @@ export interface Store extends RateStore {
   putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }): Promise<void>;
   getMutualCache(xUserId: string): Promise<MutualCacheEntry | null>;
   deleteMutualCache(xUserId: string): Promise<void>;
+  putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }): Promise<void>;
+  getLiveMutual(userA: string, userB: string): Promise<LiveMutualEntry | null>;
+  deleteLiveMutualsForUser(xUserId: string): Promise<void>;
 
   // ---- pruning & storage cap ----
   getTotalStoredBytes(): Promise<number>;
@@ -242,6 +260,7 @@ export interface Store extends RateStore {
   pruneVerifyTickets(beforeIso: string): Promise<number>;
   pruneOAuthStates(beforeIso: string): Promise<number>;
   pruneMutualCache(beforeIso: string): Promise<number>;
+  pruneLiveMutuals(beforeIso: string): Promise<number>;
   pruneRateLimits(nowMs: number): Promise<number>;
 }
 
@@ -321,7 +340,7 @@ export class MemoryStore implements Store {
     if (this.agents.has(a.x_user_id)) throw xUserIdTaken();
     this.claimHandle(a.x_handle, a.x_user_id, registration);
     const at = this.stamp();
-    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: at, updated_at: at, ...a };
+    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: at, updated_at: at, ...a };
     this.agents.set(row.x_user_id, row);
     return clone(row);
   }
@@ -471,7 +490,7 @@ export class MemoryStore implements Store {
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt) || a.x_user_id !== xUserId) return null;
     this.claimHandle(a.x_handle, xUserId, registration);
     const at = this.stamp();
-    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, ban_reason: null, quota_bytes: old.quota_bytes, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
+    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, ban_reason: null, quota_bytes: old.quota_bytes, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
     // Access belongs to the old registration, even on completed threads.
     for (const id of this.threadsOf.get(xUserId) ?? []) {
       const t = this.threads.get(id)!;
@@ -489,7 +508,7 @@ export class MemoryStore implements Store {
     return true;
   }
   private retire(old: Agent) {
-    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, updated_at: this.stamp() });
+    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, updated_at: this.stamp() });
   }
 
   // ---- persisted ephemeral state (in-memory backend) ----
@@ -498,6 +517,7 @@ export class MemoryStore implements Store {
   private oauthStates = new Map<string, OAuthState>();
   private mutualCache = new Map<string, MutualCacheEntry>();
   private mutualCacheIds = 0;
+  private liveMutuals = new Map<string, LiveMutualEntry>();
   private rateBuckets = new Map<string, Map<string, RateBucket>>();
 
   async putVerifyTicket(ticket: VerifyTicket, opts?: { maxTickets?: number; expireBefore?: string }) {
@@ -628,6 +648,41 @@ export class MemoryStore implements Store {
       if (v.expires_at <= beforeIso) {
         this.mutualCacheIds -= v.ids.length;
         this.mutualCache.delete(k);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }) {
+    const key = `${entry.user_a}:${entry.user_b}`;
+    this.liveMutuals.delete(key);
+    const max = opts?.maxEntries ?? 50_000;
+    if (this.liveMutuals.size >= max) {
+      if (opts?.nowIso) {
+        for (const [k, v] of this.liveMutuals) if (v.expires_at <= opts.nowIso) this.liveMutuals.delete(k);
+      }
+      while (this.liveMutuals.size >= max) {
+        const oldest = this.liveMutuals.keys().next().value as string | undefined;
+        if (!oldest) break;
+        this.liveMutuals.delete(oldest);
+      }
+    }
+    this.liveMutuals.set(key, clone(entry));
+  }
+  async getLiveMutual(userA: string, userB: string) {
+    return clone(this.liveMutuals.get(`${userA}:${userB}`) ?? null);
+  }
+  async deleteLiveMutualsForUser(xUserId: string) {
+    for (const [k, v] of this.liveMutuals) {
+      if (v.user_a === xUserId || v.user_b === xUserId) this.liveMutuals.delete(k);
+    }
+  }
+  async pruneLiveMutuals(beforeIso: string) {
+    let n = 0;
+    for (const [k, v] of this.liveMutuals) {
+      if (v.expires_at <= beforeIso) {
+        this.liveMutuals.delete(k);
         n++;
       }
     }
@@ -955,7 +1010,7 @@ export class SupabaseStore implements Store {
     if (registration) return this.register("reclaim", a, registration, ifUpdatedAt);
     const now = nextStamp(ifUpdatedAt);
     let q = this.db.from("mesh_agents")
-      .update({ ...a, id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, created_at: now, updated_at: now })
+      .update({ ...a, id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, created_at: now, updated_at: now })
       .eq("x_user_id", xUserId).eq("x_verified", false).is("ban_reason", null);
     if (ifUpdatedAt !== undefined) q = q.eq("updated_at", ifUpdatedAt);
     return one<Agent>(await q.select("*").maybeSingle());
@@ -965,7 +1020,7 @@ export class SupabaseStore implements Store {
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
     const rows = many<{ id: string }>(
       await this.db.from("mesh_agents")
-        .update({ x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, updated_at: nextStamp(old.updated_at) })
+        .update({ x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, updated_at: nextStamp(old.updated_at) })
         .eq("x_user_id", xUserId).eq("updated_at", old.updated_at).eq("x_verified", false).is("ban_reason", null).select("id"),
     );
     return rows.length > 0;
@@ -1012,6 +1067,20 @@ export class SupabaseStore implements Store {
   }
   async pruneMutualCache(beforeIso: string) {
     return many<{ x_user_id: string }>(await this.db.from("mesh_mutual_cache").delete().lte("expires_at", beforeIso).select("x_user_id")).length;
+  }
+
+  async putLiveMutual(entry: LiveMutualEntry) {
+    check(await this.db.from("mesh_live_mutuals").upsert(entry, { onConflict: "user_a,user_b" }));
+  }
+  async getLiveMutual(userA: string, userB: string) {
+    return one<LiveMutualEntry>(await this.db.from("mesh_live_mutuals").select("user_a,user_b,is_mutual,checked_at,expires_at").eq("user_a", userA).eq("user_b", userB).maybeSingle());
+  }
+  async deleteLiveMutualsForUser(xUserId: string) {
+    if (!/^\d{1,20}$/.test(xUserId)) return;
+    check(await this.db.from("mesh_live_mutuals").delete().or(`user_a.eq.${xUserId},user_b.eq.${xUserId}`));
+  }
+  async pruneLiveMutuals(beforeIso: string) {
+    return many<{ user_a: string }>(await this.db.from("mesh_live_mutuals").delete().lte("expires_at", beforeIso).select("user_a")).length;
   }
 
   async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {

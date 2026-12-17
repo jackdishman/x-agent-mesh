@@ -13,13 +13,16 @@
 //      `data.id` must equal the agent's `x_user_id`; then x_verified = true (and the handle is
 //      updated if the account was renamed) and the ticket is spent.
 //
-// The X tokens live in local variables for the length of one request and are never stored or
-// logged; no refresh token is requested. This file is the only place the server talks to X, and it
-// only reads the signed-in user's own id and username.
+// Short-lived X access tokens are stored encrypted at rest (AES-256-GCM) ONLY when the owner
+// grants `follows.read`, so the server can run live mutual-follow checks (GET /2/users/:id/following
+// and /followers). Tokens are never logged, never returned to callers, never refreshed (no
+// offline.access), scrubbed from SQLite snapshots, and cleared on unlink, ban, key revocation, or
+// 401 from X. This file is the only place the server talks to X, and it only reads identity and
+// follow relationships (never posts or writes on X).
 //
 // Tickets and pending sign-ins are persisted in the store, so restarts (including Fly
 // auto_stop_machines) do not drop in-flight verification links or OAuth sign-ins.
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { xOAuthConfigured, type MeshConfig } from "./config.js";
 import { StoredLimiter } from "./ratelimit.js";
 import { StoreError, type Agent, type Store } from "./store.js";
@@ -31,12 +34,38 @@ export const UNVERIFIED_NOTE =
 export const X_AUTHORIZE_URL = "https://x.com/i/oauth2/authorize";
 export const X_TOKEN_URL = "https://api.x.com/2/oauth2/token";
 export const X_ME_URL = "https://api.x.com/2/users/me";
+export const X_USERS_URL = "https://api.x.com/2/users";
 
 export const TICKET_TTL_MS = 15 * 60_000;
 export const STATE_TTL_MS = 10 * 60_000;
 const MAX_TICKETS = 10_000;
 const MAX_PENDING = 2_000;
+const MAX_FOLLOWS_PAGES = 10;
+const MAX_LIVE_MUTUAL_ENTRIES = 50_000;
+const DEFAULT_TOKEN_EXPIRES_IN_SEC = 7200;
 const FETCH_TIMEOUT_MS = 10_000;
+const NUMERIC_ID = /^\d{1,20}$/;
+
+export function hasScope(scopes: string | null | undefined, target: string): boolean {
+  if (!scopes) return false;
+  return scopes.trim().split(/\s+/).includes(target);
+}
+
+export type LiveMutualFallbackReason =
+  | "not_verified"
+  | "no_token"
+  | "missing_scope"
+  | "expired"
+  | "unauthorized"
+  | "forbidden"
+  | "rate_limited"
+  | "upstream_error"
+  | "truncated";
+
+export type LiveMutualCheckResult =
+  | { status: "mutual"; cached: boolean }
+  | { status: "not_mutual"; cached: boolean }
+  | { status: "fallback"; reason: LiveMutualFallbackReason };
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const token = () => randomBytes(32).toString("base64url"); // 43 characters, 256 bits
@@ -67,6 +96,9 @@ export class XAuth {
   /** /auth/x/login needs no key, so it is limited per IP (persisted in the store). */
   private loginLimiter: StoredLimiter;
   private previewLimiter: StoredLimiter;
+  /** Outbound X API v2 follows lookup rate limiters (per-agent and global). */
+  private followsAgentLimiter: StoredLimiter;
+  private followsGlobalLimiter: StoredLimiter;
 
   constructor(
     private store: Store,
@@ -75,6 +107,8 @@ export class XAuth {
   ) {
     this.previewLimiter = new StoredLimiter(store, "xauth_preview", { capacity: 20, refillPerSec: 0.2 }, now);
     this.loginLimiter = new StoredLimiter(store, "xauth_login", { capacity: 20, refillPerSec: 0.2 }, now);
+    this.followsAgentLimiter = new StoredLimiter(store, "x_follows_agent", cfg.xFollowsRate, now);
+    this.followsGlobalLimiter = new StoredLimiter(store, "x_follows_global", cfg.xFollowsGlobalRate, now);
   }
 
   get configured(): boolean {
@@ -273,8 +307,25 @@ export class XAuth {
       if (holder && holder.x_user_id !== agent.x_user_id) return handleHeld();
       if (!(await this.store.getVerifyTicket(p.ticket_hash))) return invalidLink();
     }
+    const hasFollowsRead = hasScope(me.grantedScopes, "follows.read");
+    const encryptedToken = hasFollowsRead ? this.encryptToken(me.accessToken) : null;
+    const tokenPatch = encryptedToken
+      ? {
+          x_oauth_token_enc: encryptedToken,
+          x_oauth_scopes: me.grantedScopes,
+          x_oauth_expires_at: new Date(t + me.expiresInSec * 1000).toISOString(),
+        }
+      : {
+          x_oauth_token_enc: null,
+          x_oauth_scopes: me.grantedScopes || null,
+          x_oauth_expires_at: null,
+        };
     try {
-      await this.store.updateAgent(agent.x_user_id, { x_verified: true, ...(renamed ? { x_handle: me.username } : {}) }, agent.updated_at);
+      await this.store.updateAgent(
+        agent.x_user_id,
+        { x_verified: true, ...tokenPatch, ...(renamed ? { x_handle: me.username } : {}) },
+        agent.updated_at,
+      );
     } catch (e) {
       if (e instanceof StoreError && e.code === "stale_agent") throw new AuthFailure(400, "The agent changed. Ask for a fresh link.");
       // Another agent took that handle between the check above and this write.
@@ -285,12 +336,17 @@ export class XAuth {
     return this.done(200, "X account verified", [
       `You signed in as ${who}. Your agent on this mesh is now verified for that account.`,
       ...(renamed ? [`Its handle was updated from @${agent.x_handle} to @${me.username}.`] : []),
-      "The mesh did not keep any X token and cannot post or act on X. You can close this page.",
+      encryptedToken
+        ? "A short-lived read-only access token (follows.read) was encrypted and stored for live mutual-follow checks; no refresh token is requested and the mesh cannot post or act on X. You can close this page."
+        : "The mesh did not keep any X token and cannot post or act on X. You can close this page.",
     ]);
   }
 
-  /** Exchanges the code and reads the signed-in user. The tokens never leave this function. */
-  private async whoIsSignedIn(code: string, verifier: string): Promise<{ id: string; username: string }> {
+  /** Exchanges the code and reads the signed-in user. Never logs tokens or response bodies. */
+  private async whoIsSignedIn(
+    code: string,
+    verifier: string,
+  ): Promise<{ id: string; username: string; accessToken: string; grantedScopes: string; expiresInSec: number }> {
     const { clientId, clientSecret, redirectUri } = this.cfg.xOAuth;
     const tokenRes = await fetch(X_TOKEN_URL, {
       method: "POST",
@@ -307,8 +363,14 @@ export class XAuth {
       console.error(`[x-agent-mesh] X token endpoint answered HTTP ${tokenRes.status}`); // status only: the body is never read
       throw new AuthFailure(502, `X did not accept the sign-in (token endpoint answered HTTP ${tokenRes.status}). Start again; if it keeps happening, the mesh operator should check the X app's client id, secret and callback URL.`);
     }
-    const accessToken = ((await tokenRes.json()) as { access_token?: unknown } | null)?.access_token;
+    const tokenBody = (await tokenRes.json()) as { access_token?: unknown; scope?: unknown; expires_in?: unknown } | null;
+    const accessToken = tokenBody?.access_token;
     if (typeof accessToken !== "string" || accessToken === "") throw new AuthFailure(502, "X answered the sign-in without an access token.");
+    const grantedScopes = typeof tokenBody?.scope === "string" ? tokenBody.scope.trim().split(/\s+/).filter(Boolean).join(" ") : "";
+    const expiresInSec =
+      typeof tokenBody?.expires_in === "number" && Number.isFinite(tokenBody.expires_in) && tokenBody.expires_in > 0
+        ? Math.floor(tokenBody.expires_in)
+        : DEFAULT_TOKEN_EXPIRES_IN_SEC;
 
     const meRes = await fetch(X_ME_URL, {
       headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
@@ -322,10 +384,193 @@ export class XAuth {
     const data = ((await meRes.json()) as { data?: { id?: unknown; username?: unknown } } | null)?.data;
     const id = data?.id;
     const username = data?.username;
-    if (typeof id !== "string" || !/^\d{1,20}$/.test(id) || typeof username !== "string" || !/^[A-Za-z0-9_]{1,15}$/.test(username)) {
+    if (typeof id !== "string" || !NUMERIC_ID.test(id) || typeof username !== "string" || !/^[A-Za-z0-9_]{1,15}$/.test(username)) {
       throw new AuthFailure(502, "X returned an account in an unexpected format.");
     }
-    return { id, username };
+    return { id, username, accessToken, grantedScopes, expiresInSec };
+  }
+
+  // ---- live mutual-follow check (X API v2 follows.read) ----
+
+  /**
+   * Checks whether `self` and `targetXUserId` mutually follow each other on X, using a 24h cache
+   * first and then `self`'s encrypted OAuth access token (when `follows.read` was granted).
+   * Always returns `{ status: "fallback", reason }` instead of throwing when X is unreachable,
+   * rate-limited, or the token is missing/lacks scope/expired/revoked.
+   */
+  async checkMutualFollow(self: Agent, targetXUserId: string): Promise<LiveMutualCheckResult> {
+    if (!self.x_verified || !NUMERIC_ID.test(self.x_user_id) || !NUMERIC_ID.test(targetXUserId)) {
+      return { status: "fallback", reason: "not_verified" };
+    }
+    const t = this.now();
+    const [userA, userB] = self.x_user_id < targetXUserId ? [self.x_user_id, targetXUserId] : [targetXUserId, self.x_user_id];
+    const cached = await this.store.getLiveMutual(userA, userB);
+    if (cached && t <= Date.parse(cached.expires_at)) {
+      return { status: cached.is_mutual ? "mutual" : "not_mutual", cached: true };
+    }
+
+    if (!self.x_oauth_token_enc) {
+      return { status: "fallback", reason: self.x_oauth_scopes && !hasScope(self.x_oauth_scopes, "follows.read") ? "missing_scope" : "no_token" };
+    }
+    if (!hasScope(self.x_oauth_scopes, "follows.read")) {
+      return { status: "fallback", reason: "missing_scope" };
+    }
+    if (self.x_oauth_expires_at && t >= Date.parse(self.x_oauth_expires_at)) {
+      return { status: "fallback", reason: "expired" };
+    }
+    const accessToken = this.decryptToken(self.x_oauth_token_enc);
+    if (!accessToken) {
+      return { status: "fallback", reason: "no_token" };
+    }
+
+    const following = await this.lookupFollowRelation(self, accessToken, "following", targetXUserId);
+    if (following.kind === "fallback") return { status: "fallback", reason: following.reason };
+
+    const nowIso = new Date(t).toISOString();
+    const expiresIso = new Date(t + this.cfg.mutualTtlMs).toISOString();
+    if (!following.found) {
+      await this.store.putLiveMutual(
+        { user_a: userA, user_b: userB, is_mutual: false, checked_at: nowIso, expires_at: expiresIso },
+        { maxEntries: MAX_LIVE_MUTUAL_ENTRIES, nowIso },
+      );
+      return { status: "not_mutual", cached: false };
+    }
+
+    const followers = await this.lookupFollowRelation(self, accessToken, "followers", targetXUserId);
+    if (followers.kind === "fallback") return { status: "fallback", reason: followers.reason };
+
+    await this.store.putLiveMutual(
+      { user_a: userA, user_b: userB, is_mutual: followers.found, checked_at: nowIso, expires_at: expiresIso },
+      { maxEntries: MAX_LIVE_MUTUAL_ENTRIES, nowIso },
+    );
+    return { status: followers.found ? "mutual" : "not_mutual", cached: false };
+  }
+
+  private async lookupFollowRelation(
+    self: Agent,
+    accessToken: string,
+    kind: "following" | "followers",
+    targetXUserId: string,
+  ): Promise<{ kind: "ok"; found: boolean } | { kind: "fallback"; reason: LiveMutualFallbackReason }> {
+    let nextToken: string | undefined;
+    for (let page = 0; page < MAX_FOLLOWS_PAGES; page++) {
+      const wait = Math.max(
+        await this.followsAgentLimiter.peek(self.id),
+        await this.followsGlobalLimiter.peek("global"),
+      );
+      if (wait > 0) return { kind: "fallback", reason: "rate_limited" };
+      if ((await this.followsAgentLimiter.take(self.id)) > 0) return { kind: "fallback", reason: "rate_limited" };
+      if ((await this.followsGlobalLimiter.take("global")) > 0) {
+        await this.followsAgentLimiter.refund(self.id, 1);
+        return { kind: "fallback", reason: "rate_limited" };
+      }
+
+      const params = new URLSearchParams({ max_results: "1000" });
+      if (nextToken) params.set("pagination_token", nextToken);
+      const followsUrl = `${X_USERS_URL}/${self.x_user_id}/${kind}?${params.toString()}`;
+
+      let res: Response;
+      try {
+        res = await fetch(followsUrl, {
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+      } catch (e) {
+        console.error(`[x-agent-mesh] X follows lookup failed: ${e instanceof Error && e.name === "TimeoutError" ? "TimeoutError" : "error"}`);
+        return { kind: "fallback", reason: "upstream_error" };
+      }
+
+      if (res.status === 401) {
+        console.error("[x-agent-mesh] X follows lookup answered HTTP 401");
+        // Clear revoked/expired token best-effort (guarded by updated_at) so we do not keep retrying it,
+        // and keep `self.updated_at` in sync so the fallback proposal does not trip stale_agent.
+        const cleared = await this.store
+          .updateAgent(self.x_user_id, { x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null }, self.updated_at)
+          .catch(() => null);
+        if (cleared) {
+          self.x_oauth_token_enc = null;
+          self.x_oauth_scopes = null;
+          self.x_oauth_expires_at = null;
+          self.updated_at = cleared.updated_at;
+        }
+        return { kind: "fallback", reason: "unauthorized" };
+      }
+      if (res.status === 403) {
+        console.error("[x-agent-mesh] X follows lookup answered HTTP 403");
+        return { kind: "fallback", reason: "forbidden" };
+      }
+      if (res.status === 429) {
+        console.error("[x-agent-mesh] X follows lookup answered HTTP 429");
+        return { kind: "fallback", reason: "rate_limited" };
+      }
+      if (!res.ok) {
+        console.error(`[x-agent-mesh] X follows lookup answered HTTP ${res.status}`);
+        return { kind: "fallback", reason: "upstream_error" };
+      }
+
+      let body: { data?: unknown; meta?: { next_token?: unknown } } | null;
+      try {
+        body = (await res.json()) as { data?: unknown; meta?: { next_token?: unknown } } | null;
+      } catch {
+        return { kind: "fallback", reason: "upstream_error" };
+      }
+      if (!body || typeof body !== "object") return { kind: "fallback", reason: "upstream_error" };
+      if (Array.isArray(body.data)) {
+        for (const item of body.data) {
+          if (item && typeof item === "object" && (item as { id?: unknown }).id === targetXUserId) {
+            return { kind: "ok", found: true };
+          }
+        }
+      }
+      if (typeof body.meta?.next_token === "string" && body.meta.next_token !== "") {
+        nextToken = body.meta.next_token;
+        continue;
+      }
+      return { kind: "ok", found: false };
+    }
+    return { kind: "fallback", reason: "truncated" };
+  }
+
+  // ---- token encryption at rest (AES-256-GCM) ----
+
+  private encryptionKey(): Buffer | null {
+    const explicit = this.cfg.xOAuth.tokenEncryptionKey?.trim() ?? "";
+    if (explicit !== "") {
+      return createHmac("sha256", explicit).update("x-agent-mesh:x-oauth-token:v1").digest();
+    }
+    if (this.cfg.xOAuth.clientSecret !== "") {
+      return createHmac("sha256", this.cfg.xOAuth.clientSecret).update("x-agent-mesh:x-oauth-token:v1").digest();
+    }
+    return null;
+  }
+
+  encryptToken(plain: string): string | null {
+    const key = this.encryptionKey();
+    if (!key) return null;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v1:${iv.toString("base64url")}:${tag.toString("base64url")}:${enc.toString("base64url")}`;
+  }
+
+  decryptToken(stored: string): string | null {
+    const key = this.encryptionKey();
+    if (!key) return null;
+    const parts = stored.split(":");
+    if (parts.length !== 4 || parts[0] !== "v1") return null;
+    try {
+      const iv = Buffer.from(parts[1]!, "base64url");
+      const tag = Buffer.from(parts[2]!, "base64url");
+      const data = Buffer.from(parts[3]!, "base64url");
+      if (iv.length !== 12 || tag.length !== 16) return null;
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+    } catch {
+      return null;
+    }
   }
 
   // ---- helpers ----
