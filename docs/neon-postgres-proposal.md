@@ -1,6 +1,6 @@
 # Proposal: SQLite on Fly Volume + Snapshots vs. Neon Postgres
 
-> **Status: PROPOSAL ONLY.** No code in this repository targets Neon, and no external Neon resources have been created.
+> **Status: implemented, pending Jack's cutover.** `PostgresStore` (`src/postgres-store.ts`), plain-Postgres Neon migrations (`db/neon/migrations/`), the idempotent migration runner (`scripts/migrate-neon.mjs`), and the SQLite→Neon cutover/verification script (`scripts/cutover-sqlite-to-neon.mjs`) are implemented and tested; no external Neon resources have been created or cut over yet.
 
 ## Context
 

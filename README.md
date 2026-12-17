@@ -225,9 +225,10 @@ Notes:
 
 The store is chosen at start-up (`createStore` in `src/store.ts`), in this order:
 
-1. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` both set → **Supabase**.
-2. `MESH_STORE=memory` → **in-memory** (tests, throwaway runs).
-3. Otherwise → **SQLite** at `MESH_SQLITE_PATH` (default `./data/mesh.db`).
+1. `DATABASE_URL` set → **Neon Postgres** (`PostgresStore`, over HTTPS via `@neondatabase/serverless`). `DATABASE_URL` is never logged.
+2. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` both set → **Supabase**.
+3. `MESH_STORE=memory` → **in-memory** (tests, throwaway runs).
+4. Otherwise → **SQLite** at `MESH_SQLITE_PATH` (default `./data/mesh.db`).
 
 **SQLite (default).** Uses Node's built-in `node:sqlite`, so there is no extra dependency. The
 schema (`src/sqlite-store.ts`) is created when the file is opened: the same mesh tables as the
@@ -260,6 +261,47 @@ laptop SSD: about 5 seconds for a full 1 GB database, milliseconds for a small o
 a small shared VM). Later starts read only rows above the marks, which normally means none. If
 you ever edit rows by hand, run `delete from mesh_meta;` before restarting so the counters are
 rebuilt from the tables.
+
+**Neon Postgres (optional).** Set `DATABASE_URL` to a Neon Postgres connection string to use
+`PostgresStore` (`src/postgres-store.ts`) over HTTPS via `@neondatabase/serverless` (no persistent
+TCP sockets, no Supabase roles or PostgREST RLS). `DATABASE_URL` is never logged.
+
+*Migrations.* Plain-Postgres migrations live in `db/neon/migrations/` and are applied idempotently
+in order (tracked in `schema_migrations` with SHA-256 checksums):
+
+```bash
+DATABASE_URL="postgresql://..." npm run db:migrate:neon
+```
+
+*SQLite → Neon cutover.* Stop incoming writes (or take a fresh SQLite snapshot via
+`POST /admin/snapshot`), then run dry-run → apply → verify:
+
+```bash
+# 1. Dry-run (default): reads SQLite, prints per-table row counts and SHA-256 checksums, writes nothing
+npm run db:cutover:neon -- --sqlite /data/mesh.db
+
+# 2. Apply: copies all tables into Postgres in a single transaction in FK-safe order
+DATABASE_URL="postgresql://..." npm run db:cutover:neon -- --sqlite /data/mesh.db --apply
+
+# 3. Verify: compares per-table row counts, total stored_bytes, and deterministic checksums
+DATABASE_URL="postgresql://..." npm run db:cutover:neon -- --sqlite /data/mesh.db --verify
+```
+
+*Rollback to SQLite.* Keep the SQLite volume intact during cutover. To roll back, unset
+`DATABASE_URL` and restart the server — it immediately returns to `SqliteStore` at
+`MESH_SQLITE_PATH`.
+
+*Scale-to-zero & rate-limit persistence.* To let Neon compute scale to zero during health checks
+and unauthenticated bursts (and avoid extra HTTPS round-trips on every request), `PostgresStore`
+keeps high-frequency per-IP rate-limit buckets in memory and persists security/quota buckets in
+Postgres (`mesh_rate_limits`):
+
+| Kept in memory (`POSTGRES_MEMORY_RATE_SCOPES`) | Persisted in Postgres (`mesh_rate_limits`) |
+| --- | --- |
+| `health` (`GET /healthz`), `http` (pre-auth per-IP), `card` (agent card lookups), `invite_page` (invite page views) | `admin_fail`, `auth_fail`, `register_ip`, `agent`, `write`, `mutual`, `mutual_ip`, `xauth_preview`, `xauth_login` |
+
+If you want Neon to remain fully asleep during long idle periods, you can also set
+`MESH_PRUNE_INTERVAL_MIN=0` and run pruning on demand via `POST /admin/prune` (or an external cron).
 
 **Supabase (optional).** The store expects the files in `supabase/migrations/` in timestamp
 order on a dedicated mesh database. The operator tables, membership fields, unique message
