@@ -6,7 +6,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { DEFAULT_MAX_KEYS, stepBucket, type RateMode, type RateRequest } from "./ratelimit.js";
-import { participation, threadState, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
+import { participation, threadState, type AgentCapabilities, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
 import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, validateSnapshotDir, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
@@ -246,6 +246,9 @@ export class SqliteStore implements Store {
       const columns = this.all("pragma table_info(mesh_agents)").map((r) => r.name);
       if (!columns.includes("ban_reason")) this.db.exec("alter table mesh_agents add column ban_reason text");
       if (!columns.includes("quota_bytes")) this.db.exec("alter table mesh_agents add column quota_bytes integer check (quota_bytes >= 0)");
+      if (!columns.includes("capabilities")) this.db.exec("alter table mesh_agents add column capabilities text check (capabilities is null or json_valid(capabilities))");
+      if (!columns.includes("webhook_url")) this.db.exec("alter table mesh_agents add column webhook_url text");
+      if (!columns.includes("webhook_secret")) this.db.exec("alter table mesh_agents add column webhook_secret text");
     });
     this.tx(() => {
       const columns = this.all("pragma table_info(mesh_threads)").map((r) => r.name);
@@ -592,11 +595,12 @@ export class SqliteStore implements Store {
   async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string, registration?: RegistrationOptions) {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
-    for (const col of ["x_handle", "agent_card_url", "display_name", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified", "created_at", "ban_reason", "quota_bytes"] as const) {
+    for (const col of ["x_handle", "agent_card_url", "display_name", "capabilities", "webhook_url", "webhook_secret", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified", "created_at", "ban_reason", "quota_bytes"] as const) {
       const v = patch[col];
       if (v === undefined) continue;
       sets.push(`${col} = ?`);
-      params.push(typeof v === "boolean" ? (v ? 1 : 0) : v);
+      if (col === "capabilities") params.push(v === null ? null : JSON.stringify(v));
+      else params.push(typeof v === "boolean" ? (v ? 1 : 0) : (v as SQLInputValue));
     }
     return this.tx(() => {
       if (patch.x_handle !== undefined) this.claimHandle(patch.x_handle, xUserId, registration);
@@ -691,6 +695,9 @@ export class SqliteStore implements Store {
   private existingMessage(threadId: string, sender: string, messageId: string) {
     return message(this.get(`select * from mesh_messages where thread_id = ? and from_x_user_id = ?
       and json_extract(message, '$.messageId') = ? and legacy_duplicate = 0`, threadId, sender, messageId));
+  }
+  async getMessage(threadId: string, id: string) {
+    return message(this.get("select * from mesh_messages where thread_id = ? and id = ?", threadId, id));
   }
   async getMessageById(threadId: string, sender: string, messageId: string) {
     return this.existingMessage(threadId, sender, messageId);
@@ -796,7 +803,7 @@ export class SqliteStore implements Store {
       const at = this.stamp(String(old.updated_at));
       // A new id: verification links issued for the old registration no longer match it.
       return agent(this.must(
-        "update mesh_agents set id = ?, x_handle = ?, agent_card_url = ?, display_name = ?, owner_opt_in = ?, opted_in_at = ?, api_key_hash = ?, created_at = ?, updated_at = ? where x_user_id = ? returning *",
+        "update mesh_agents set id = ?, x_handle = ?, agent_card_url = ?, display_name = ?, capabilities = null, webhook_url = null, webhook_secret = null, owner_opt_in = ?, opted_in_at = ?, api_key_hash = ?, created_at = ?, updated_at = ? where x_user_id = ? returning *",
         randomUUID(), a.x_handle, a.agent_card_url, a.display_name, a.owner_opt_in ? 1 : 0, a.opted_in_at, a.api_key_hash, at, at, xUserId,
       ))!;
     });
@@ -807,7 +814,7 @@ export class SqliteStore implements Store {
   private retire(xUserId: string, ifUpdatedAt?: string) {
     const old = this.get("select id, updated_at from mesh_agents where x_user_id = ? and x_verified = 0 and ban_reason is null", xUserId);
     if (!old || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
-    this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(String(old.updated_at)), xUserId);
+    this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, webhook_url = null, webhook_secret = null, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(String(old.updated_at)), xUserId);
     return true;
   }
 
@@ -1085,12 +1092,23 @@ function invite(r: Row | undefined): Invite | null {
 }
 function agent(r: Row | undefined): Agent | null {
   if (!r) return null;
+  let capabilities: AgentCapabilities | null = null;
+  if (typeof r.capabilities === "string" && r.capabilities !== "") {
+    try {
+      capabilities = JSON.parse(r.capabilities) as AgentCapabilities;
+    } catch {
+      capabilities = null;
+    }
+  }
   return {
     id: String(r.id),
     x_user_id: String(r.x_user_id),
     x_handle: String(r.x_handle),
     agent_card_url: text(r.agent_card_url),
     display_name: text(r.display_name),
+    capabilities,
+    webhook_url: text(r.webhook_url),
+    webhook_secret: text(r.webhook_secret),
     owner_opt_in: Boolean(r.owner_opt_in),
     opted_in_at: text(r.opted_in_at),
     x_verified: Boolean(r.x_verified),

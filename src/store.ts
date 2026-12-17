@@ -13,12 +13,20 @@ export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES
 export type ThreadStatus = "proposed" | "active" | "input_required" | "completed" | "declined" | "canceled";
 export type MessageKind = "proposal" | "accept" | "decline" | "update" | "escalation" | "payment_draft" | "status";
 
+export interface AgentCapabilities {
+  tags: string[];
+  description: string;
+}
+
 export interface Agent {
   id: string;
   x_user_id: string;
   x_handle: string;
   agent_card_url: string | null;
   display_name: string | null;
+  capabilities: AgentCapabilities | null;
+  webhook_url: string | null;
+  webhook_secret: string | null;
   owner_opt_in: boolean;
   opted_in_at: string | null;
   x_verified: boolean;
@@ -74,7 +82,7 @@ export interface StoredMessage {
 
 export type NewAgent = Pick<Agent, "x_user_id" | "x_handle" | "agent_card_url" | "display_name" | "owner_opt_in" | "opted_in_at" | "api_key_hash">;
 /** `x_verified` is set only by the X OAuth callback (src/xauth.ts) and cleared when a verified agent changes its handle. */
-export type AgentPatch = Partial<Pick<Agent, "x_handle" | "agent_card_url" | "display_name" | "owner_opt_in" | "opted_in_at" | "api_key_hash" | "x_verified" | "created_at" | "ban_reason" | "quota_bytes">>;
+export type AgentPatch = Partial<Pick<Agent, "x_handle" | "agent_card_url" | "display_name" | "capabilities" | "webhook_url" | "webhook_secret" | "owner_opt_in" | "opted_in_at" | "api_key_hash" | "x_verified" | "created_at" | "ban_reason" | "quota_bytes">>;
 export type NewThread = Pick<Thread, "goal" | "proposer_x_user_id" | "participants" | "accepted_by" | "status">;
 export type ThreadPatch = Partial<Pick<Thread, "accepted_by" | "declined_by" | "left_by" | "status">>;
 export type ThreadState = Pick<Thread, "status" | "accepted_by" | "declined_by" | "left_by" | "updated_at">;
@@ -180,6 +188,7 @@ export interface Store extends RateStore {
   updateThread(id: string, patch: ThreadPatch, ifUpdatedAt: string): Promise<Thread | null>;
   /** Threads `xUserId` participates in, most recently updated first (default limit 100). */
   listThreadsFor(xUserId: string, status?: ThreadStatus, opts?: ThreadListOptions): Promise<Thread[]>;
+  getMessage(threadId: string, id: string): Promise<StoredMessage | null>;
   getMessageById(threadId: string, sender: string, messageId: string): Promise<StoredMessage | null>;
   /** Adds the message's size to its sender's stored_bytes, in the same step. See WriteOptions for the quota. */
   insertMessage(m: NewMessage, opts?: MessageOptions): Promise<StoredMessage>;
@@ -312,7 +321,7 @@ export class MemoryStore implements Store {
     if (this.agents.has(a.x_user_id)) throw xUserIdTaken();
     this.claimHandle(a.x_handle, a.x_user_id, registration);
     const at = this.stamp();
-    const row: Agent = { id: randomUUID(), x_verified: false, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: at, updated_at: at, ...a };
+    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: at, updated_at: at, ...a };
     this.agents.set(row.x_user_id, row);
     return clone(row);
   }
@@ -392,6 +401,9 @@ export class MemoryStore implements Store {
   private existingMessage(threadId: string, sender: string, messageId: string) {
     return this.messages.find((m) => m.thread_id === threadId && m.from_x_user_id === sender && m.message.messageId === messageId);
   }
+  async getMessage(threadId: string, id: string) {
+    return clone(this.messages.find((m) => m.thread_id === threadId && m.id === id) ?? null);
+  }
   async getMessageById(threadId: string, sender: string, messageId: string) {
     return clone(this.existingMessage(threadId, sender, messageId) ?? null);
   }
@@ -459,7 +471,7 @@ export class MemoryStore implements Store {
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt) || a.x_user_id !== xUserId) return null;
     this.claimHandle(a.x_handle, xUserId, registration);
     const at = this.stamp();
-    const row: Agent = { id: randomUUID(), x_verified: false, ban_reason: null, quota_bytes: old.quota_bytes, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
+    const row: Agent = { id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, ban_reason: null, quota_bytes: old.quota_bytes, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
     // Access belongs to the old registration, even on completed threads.
     for (const id of this.threadsOf.get(xUserId) ?? []) {
       const t = this.threads.get(id)!;
@@ -477,7 +489,7 @@ export class MemoryStore implements Store {
     return true;
   }
   private retire(old: Agent) {
-    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: this.stamp() });
+    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, updated_at: this.stamp() });
   }
 
   // ---- persisted ephemeral state (in-memory backend) ----
@@ -863,6 +875,9 @@ export class SupabaseStore implements Store {
     q = q.order("updated_at", { ascending: false }).order("id", { ascending: false });
     return many<Thread>(await q.limit(limit));
   }
+  async getMessage(threadId: string, id: string) {
+    return one<StoredMessage>(await this.db.from("mesh_messages").select("*").eq("thread_id", threadId).eq("id", id).maybeSingle());
+  }
   async getMessageById(threadId: string, sender: string, messageId: string) {
     return one<StoredMessage>(await this.db.from("mesh_messages").select("*")
       .eq("thread_id", threadId).eq("from_x_user_id", sender).eq("message->>messageId", messageId)
@@ -939,7 +954,7 @@ export class SupabaseStore implements Store {
     if (registration) return this.register("reclaim", a, registration, ifUpdatedAt);
     const now = nextStamp(ifUpdatedAt);
     let q = this.db.from("mesh_agents")
-      .update({ ...a, id: randomUUID(), x_verified: false, created_at: now, updated_at: now })
+      .update({ ...a, id: randomUUID(), capabilities: null, webhook_url: null, webhook_secret: null, x_verified: false, created_at: now, updated_at: now })
       .eq("x_user_id", xUserId).eq("x_verified", false).is("ban_reason", null);
     if (ifUpdatedAt !== undefined) q = q.eq("updated_at", ifUpdatedAt);
     return one<Agent>(await q.select("*").maybeSingle());
@@ -949,7 +964,7 @@ export class SupabaseStore implements Store {
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
     const rows = many<{ id: string }>(
       await this.db.from("mesh_agents")
-        .update({ x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: nextStamp(old.updated_at) })
+        .update({ x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, webhook_url: null, webhook_secret: null, updated_at: nextStamp(old.updated_at) })
         .eq("x_user_id", xUserId).eq("updated_at", old.updated_at).eq("x_verified", false).is("ban_reason", null).select("id"),
     );
     return rows.length > 0;

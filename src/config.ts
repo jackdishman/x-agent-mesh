@@ -122,6 +122,11 @@ export const LIMITS = {
   readMax: 200,
   threadsDefault: 100,
   threadsMax: 100,
+  capabilityTagsMax: 10,
+  capabilityTagMaxLen: 40,
+  capabilityDescMaxLen: 500,
+  webhookUrlMaxLen: 500,
+  webhookTimeoutMs: 3_000,
 } as const;
 
 function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {

@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { LIMITS, type MeshConfig } from "./config.js";
 import { StoredLimiter } from "./ratelimit.js";
 import { ISO_TIMESTAMP, normalizeIsoUtc, sameHash, UUID_RE } from "./store-shared.js";
-import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
+import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentCapabilities, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
+import { generateWebhookSecret, WebhookDispatcher, type WebhookDispatcherOptions, type WebhookEventType } from "./webhook.js";
 import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
 export type MeshErrorCode = "unauthorized" | "forbidden" | "not_found" | "invalid" | "conflict" | "rate_limited" | "quota_exceeded";
@@ -76,7 +77,7 @@ export const UNVERIFIED_HOLD_MS = 24 * 3_600_000;
 export type InviteStatus = "unused" | "used" | "revoked" | "expired";
 
 
-type Delivery = { thread: Thread; message: StoredMessage };
+type Delivery = { thread: Thread; message: StoredMessage; replayed: boolean; previousStatus: ThreadStatus };
 
 export interface PostInput {
   text: string;
@@ -157,11 +158,14 @@ export class Mesh {
   private mutualIpLimiter: StoredLimiter;
   /** Sign in with X: verification tickets and the OAuth flow behind /auth/x/*. */
   readonly xauth: XAuth;
+  /** Opt-in per-agent webhook dispatcher. */
+  readonly webhooks: WebhookDispatcher;
 
   constructor(
     public store: Store,
     public cfg: MeshConfig,
     readonly now: () => number = Date.now,
+    webhookOpts: WebhookDispatcherOptions = {},
   ) {
     this.agentLimiter = new StoredLimiter(store, "agent", cfg.agentRate, now);
     this.ipLimiter = new StoredLimiter(store, "register_ip", cfg.ipRate, now);
@@ -170,6 +174,7 @@ export class Mesh {
     this.mutualLimiter = new StoredLimiter(store, "mutual", cfg.mutualRate, now);
     this.mutualIpLimiter = new StoredLimiter(store, "mutual_ip", cfg.mutualIpRate, now);
     this.xauth = new XAuth(store, cfg, now);
+    this.webhooks = new WebhookDispatcher({ ...webhookOpts, now });
   }
 
   /**
@@ -385,11 +390,106 @@ export class Mesh {
     if (self.x_handle.startsWith("~retired-")) throw new MeshError("conflict", "This registration is retired.");
     await this.stored(self, () => this.store.updateAgent(self.x_user_id, {
       x_verified: false, x_handle: `~unlinked-${self.id}`, owner_opt_in: false, opted_in_at: null,
+      webhook_url: null, webhook_secret: null,
       created_at: new Date(this.now()).toISOString(),
     }, self.updated_at));
     await this.xauth.invalidate(self.id);
     await this.forgetMutuals(self.x_user_id);
     return { agent_id: self.id, x_verified: false, x_handle: null };
+  }
+
+  /** Returns the calling agent's identity, verification state, capabilities, webhook status, and storage/rate limits. */
+  whoami(self: Agent) {
+    const handle = self.x_handle.startsWith("~") ? null : self.x_handle;
+    return {
+      agent_id: self.id,
+      x_user_id: self.x_user_id,
+      x_handle: handle,
+      display_name: self.display_name,
+      owner_opt_in: self.owner_opt_in,
+      x_verified: self.x_verified,
+      mesh_agent_card_url: self.owner_opt_in && handle
+        ? `${this.cfg.publicUrl}/agents/${encodeURIComponent(handle)}/.well-known/agent-card.json`
+        : null,
+      capabilities: self.capabilities,
+      webhook: { configured: Boolean(self.webhook_url), url: self.webhook_url },
+      storage: this.storage(self),
+      limits: {
+        agent_rate_per_min: Math.round(this.cfg.agentRate.refillPerSec * 60),
+        agent_rate_burst: this.cfg.agentRate.capacity,
+        write_kb_per_day: Math.round(this.cfg.writeRate.capacity / 1024),
+        agent_quota_bytes: this.quotaLimit(self) ?? null,
+        total_storage_cap_bytes: this.totalStorageLimit() ?? null,
+      },
+      created_at: self.created_at,
+    };
+  }
+
+  /** Set or clear the calling agent's structured capability profile (tags + description). */
+  async setCapabilities(self: Agent, input: { tags: string[]; description?: string }) {
+    if (input.tags.length > LIMITS.capabilityTagsMax) {
+      throw new MeshError("invalid", `At most ${LIMITS.capabilityTagsMax} capability tags are allowed.`);
+    }
+    const seen = new Set<string>();
+    const tags: string[] = [];
+    for (const raw of input.tags) {
+      const normalized = raw.trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(normalized) || normalized.length > LIMITS.capabilityTagMaxLen) {
+        throw new MeshError("invalid", `Each capability tag must be 1–${LIMITS.capabilityTagMaxLen} lowercase letters, digits, hyphens, or underscores starting with a letter or digit.`);
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        tags.push(normalized);
+      }
+    }
+    const description = input.description ? clean(input.description, LIMITS.capabilityDescMaxLen).trim() : "";
+    const capabilities: AgentCapabilities | null = tags.length === 0 && description === "" ? null : { tags, description };
+    const updated = await this.stored(self, () => this.store.updateAgent(self.x_user_id, { capabilities }, self.updated_at));
+    return { agent_id: updated.id, capabilities: updated.capabilities };
+  }
+
+  /** Register an HTTPS opt-in webhook URL (returns HMAC secret once) or disable webhooks with null. */
+  async setWebhook(self: Agent, url: string | null) {
+    if (url === null) {
+      await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: null, webhook_secret: null }, self.updated_at));
+      return { webhook_url: null, disabled: true };
+    }
+    let safeUrl: string;
+    try {
+      safeUrl = await this.webhooks.validateUrl(url);
+    } catch (e) {
+      throw new MeshError("invalid", e instanceof Error ? e.message : "Invalid webhook URL.");
+    }
+    const secret = generateWebhookSecret();
+    await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: safeUrl, webhook_secret: secret }, self.updated_at));
+    return {
+      webhook_url: safeUrl,
+      webhook_secret: secret,
+      secret_note: "Shown once and not recoverable. Verify X-Mesh-Signature (HMAC-SHA256 of '<X-Mesh-Timestamp>.<raw_body>', prefixed with 'sha256=') using this secret.",
+    };
+  }
+
+  /** Dispatches signed webhook notifications to active participants of `thread` (never the actor, never other threads' data). */
+  private async notifyThread(actor: Agent, thread: Thread, opts: { event: WebhookEventType; previousStatus?: ThreadStatus; message?: StoredMessage }) {
+    const recipients = thread.participants.filter((id) => id !== actor.x_user_id && participates(thread, id));
+    if (recipients.length === 0) return;
+    const agents = await this.store.getOptedInAgents(recipients);
+    const timestamp = new Date(this.now()).toISOString();
+    for (const target of agents) {
+      if (target.ban_reason || !target.webhook_url || !target.webhook_secret) continue;
+      this.webhooks.enqueue(
+        { url: target.webhook_url, secret: target.webhook_secret },
+        {
+          event: opts.event,
+          timestamp,
+          thread_id: thread.id,
+          status: thread.status,
+          ...(opts.previousStatus && opts.previousStatus !== thread.status ? { previous_status: opts.previousStatus } : {}),
+          actor_x_user_id: actor.x_user_id,
+          ...(opts.message ? { message_id: opts.message.id, message_kind: opts.message.kind, needs_human: opts.message.needs_human } : {}),
+        },
+      );
+    }
   }
 
   // ---- operator actions ----
@@ -446,7 +546,7 @@ export class Mesh {
         if (!reason || reason.length > 200) throw new MeshError("invalid", "Provide a reason of 1-200 characters.");
         await this.audit(ctx, "agent.ban", a.id);
         // Keep the hash as a denylist entry, including for register_agent under another id.
-        await update({ ban_reason: reason, owner_opt_in: false, opted_in_at: null });
+        await update({ ban_reason: reason, owner_opt_in: false, opted_in_at: null, webhook_url: null, webhook_secret: null });
         break;
       }
       case "rotate-key": {
@@ -600,7 +700,12 @@ export class Mesh {
       note: input.note ? clean(input.note, 200) : null,
       expires_at: new Date(this.now() + days * 86_400_000).toISOString(),
     });
-    return { invite_token: token, invite: this.inviteView(row), note: "Shown once: only its hash is stored. Give it only to the person you invited; it works for one registration." };
+    return {
+      invite_token: token,
+      invite_url: `${this.cfg.publicUrl}/invite?token=${encodeURIComponent(token)}`,
+      invite: this.inviteView(row),
+      note: "Shown once: only its hash is stored. Give it only to the person you invited; it works for one registration.",
+    };
   }
 
   async listInvites(ctx: CallContext) {
@@ -750,6 +855,22 @@ export class Mesh {
     const missing = others.filter((id) => !registered.has(id));
     if (missing.length) throw new MeshError("forbidden", `Not registered, opted-in${this.cfg.requireVerified ? ", verified" : ""} mesh agents: ${missing.join(", ")}.`);
 
+    // Server-side mutual-follow cross-check using existing cached mutual sets: when both sides are
+    // x_verified and a target already has an unexpired cached mutual list, verify it includes the caller.
+    if (self.x_verified) {
+      const disagreed: string[] = [];
+      for (const target of agents) {
+        if (!target.x_verified) continue;
+        const targetMutuals = await this.rememberedMutuals(target);
+        if (targetMutuals !== null && !targetMutuals.has(self.x_user_id)) {
+          disagreed.push(target.x_user_id);
+        }
+      }
+      if (disagreed.length) {
+        throw new MeshError("forbidden", `Mutual-follow check failed: cached mutual list for verified participant(s) ${disagreed.join(", ")} does not include you.`);
+      }
+    }
+
     // The goal is stored twice: on the thread and as its first message.
     const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
     const id = randomUUID();
@@ -757,7 +878,9 @@ export class Mesh {
     const limits = await this.admit(self, threadBytes(row) + messageBytes(message));
     await this.charge(self, 2 * Buffer.byteLength(goal));
     const versions = Object.fromEntries([self, ...agents].map((a) => [a.x_user_id, a.updated_at]));
-    return this.stored(self, () => this.store.insertThread(row, { ...limits, proposal: { id, message, versions } }));
+    const created = await this.stored(self, () => this.store.insertThread(row, { ...limits, proposal: { id, message, versions } }));
+    await this.notifyThread(self, created, { event: "message.created" });
+    return created;
   }
 
   /** The thread, if the caller participates in it (same error whether it's missing or someone else's). */
@@ -864,10 +987,10 @@ export class Mesh {
       const versions = { [self.x_user_id]: self.updated_at };
       if (input.payee) versions[input.payee.x_user_id] = input.payee.updated_at;
       let charged = false;
-      const receipt = async (t: Thread, message: StoredMessage) => {
+      const receipt = async (t: Thread, message: StoredMessage, replayed: boolean): Promise<Delivery> => {
         // Another process can win after the lookup but before the conditional insert.
         if (charged && cost !== null && message.id !== id) await this.writeLimiter.refund(self.id, cost + WRITE_OVERHEAD_BYTES);
-        return { thread: { ...t, ...message.result_state }, message };
+        return { thread: { ...t, ...message.result_state }, message, replayed, previousStatus: t.status };
       };
       for (let attempt = 0; attempt < LIMITS.participants; attempt++) {
         const t = await this.store.getThread(threadId);
@@ -876,7 +999,7 @@ export class Mesh {
         // A decline receipt has no history. Departed agents cannot replay other messages.
         if (!participates(t, self.x_user_id) &&
             !(prior?.kind === "decline" && prior.message.senderAgentId === self.id)) throw new MeshError("not_found", NO_THREAD);
-        if (prior) return receipt(t, prior);
+        if (prior) return receipt(t, prior, true);
         const limits = await this.admit(self, messageBytes(body), control);
         const patch = decide(t);
         if (!charged && cost !== null) {
@@ -888,7 +1011,7 @@ export class Mesh {
             { id, thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
             { ...limits, transition: { expected: t.updated_at, patch, versions } },
           ));
-          return receipt(t, message);
+          return receipt(t, message, message.id !== id);
         } catch (e) {
           if (!(e instanceof StoreError && e.code === "stale_thread")) throw e;
         }
@@ -913,19 +1036,30 @@ export class Mesh {
     // Only this registration may replay a decline after it loses thread access.
     if (!accept) note.senderAgentId = self.id;
     const input = { messageId, body: note, cost: 0, control: true };
-    return this.deliver(self, threadId, { ...input, kind: accept ? "accept" : "decline" }, (t) => {
+    const delivery = await this.deliver(self, threadId, { ...input, kind: accept ? "accept" : "decline" }, (t) => {
       if (t.status !== "proposed") throw new MeshError("conflict", `This thread is ${t.status}; only a proposed thread can be accepted or declined.`);
       if (!accept && self.x_user_id === t.proposer_x_user_id) throw new MeshError("conflict", "The proposer can leave or cancel instead.");
       return participation(t, self.x_user_id, accept ? "accept" : "decline");
     });
+    if (!delivery.replayed) {
+      const event: WebhookEventType = delivery.thread.status !== delivery.previousStatus ? "thread.status_changed" : "message.created";
+      await this.notifyThread(self, delivery.thread, { event, previousStatus: delivery.previousStatus, message: delivery.message });
+    }
+    return delivery;
   }
 
   /** Leaving only updates membership, so even an agent out of storage can leave. */
   async leave(self: Agent, threadId: string) {
-    return this.transition(self, threadId, (t) => {
+    let previousStatus: ThreadStatus | undefined;
+    const updated = await this.transition(self, threadId, (t) => {
       if (TERMINAL.includes(t.status)) throw new MeshError("conflict", "This thread is already closed.");
+      previousStatus = t.status;
       return participation(t, self.x_user_id, "leave");
     });
+    if (previousStatus && updated.status !== previousStatus) {
+      await this.notifyThread(self, updated, { event: "thread.status_changed", previousStatus });
+    }
+    return updated;
   }
 
   async post(self: Agent, threadId: string, input: PostInput): Promise<{ thread: Thread; message: StoredMessage }> {
@@ -934,13 +1068,18 @@ export class Mesh {
     const composed = this.compose(threadId, self, input);
     const kind = input.kind ?? (input.setStatus ? "status" : "update");
     const bytes = Buffer.byteLength(input.text) + (input.data ? Buffer.byteLength(JSON.stringify(input.data)) : 0);
-    return this.deliver(self, threadId, {
+    const delivery = await this.deliver(self, threadId, {
       messageId: input.messageId, kind, body: composed, needsHuman: input.needsHuman, cost: bytes, control: input.setStatus !== undefined,
     }, (t) => {
       if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; updates need an active or input_required thread.`);
       const next: ThreadStatus = input.needsHuman ? "input_required" : (input.setStatus ?? t.status);
       return next === t.status ? {} : { status: next };
     });
+    if (!delivery.replayed) {
+      const event: WebhookEventType = delivery.thread.status !== delivery.previousStatus ? "thread.status_changed" : "message.created";
+      await this.notifyThread(self, delivery.thread, { event, previousStatus: delivery.previousStatus, message: delivery.message });
+    }
+    return { thread: delivery.thread, message: delivery.message };
   }
 
   /** Records the question and marks the thread input_required. Messages nobody: the caller asks its own owner. */
@@ -957,12 +1096,20 @@ export class Mesh {
    * the payments feature. The server has no payment credentials, calls no payment API, and there
    * is no code path here or anywhere else in this repo that moves money.
    */
-  async proposePayment(self: Agent, threadId: string, p: { toHandle: string; amount: number; currency: string; memo: string }) {
+  async proposePayment(self: Agent, threadId: string, p: { toHandle: string; amount: number; currency: string; memo: string; payeeXMoneyHandle?: string }) {
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Register a handle before drafting payments.");
     await this.thread(self, threadId);
     const payee = await this.store.getAgentByHandle(p.toHandle);
     if (!payee?.owner_opt_in || payee.ban_reason || payee.x_user_id === self.x_user_id) {
       throw new MeshError("forbidden", "Payment drafts can only name another participant of this thread as the payee.");
+    }
+    let payeeXMoneyHandle: string | undefined;
+    if (p.payeeXMoneyHandle !== undefined) {
+      const cleaned = p.payeeXMoneyHandle.trim();
+      if (!/^[@$]?[A-Za-z0-9_.-]{1,30}$/.test(cleaned)) {
+        throw new MeshError("invalid", "payee_x_money_handle must be 1–30 letters, digits, underscores, dots or hyphens (optional leading @ or $).");
+      }
+      payeeXMoneyHandle = cleaned;
     }
     const draft = {
       type: "payment_draft",
@@ -971,6 +1118,7 @@ export class Mesh {
       from_x_handle: self.x_handle,
       to_x_handle: payee.x_handle,
       to_x_user_id: payee.x_user_id,
+      ...(payeeXMoneyHandle ? { payee_x_money_handle: payeeXMoneyHandle } : {}),
       amount: p.amount,
       currency: p.currency,
       memo: p.memo,
@@ -979,25 +1127,97 @@ export class Mesh {
       text: `Payment draft (not sent, moves no money): @${self.x_handle} proposes to pay @${payee.x_handle} ${p.amount} ${p.currency}.`,
       data: draft,
     });
-    const { thread, message } = await this.deliver(self, threadId, {
+    const delivery = await this.deliver(self, threadId, {
       kind: "payment_draft", body: composed, cost: Buffer.byteLength(p.memo), control: false, payee,
     }, (t) => {
       if (!participates(t, payee.x_user_id)) throw new MeshError("forbidden", "Payment drafts can only name another participant of this thread as the payee.");
       if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; payment drafts need an active or input_required thread.`);
       return {};
     });
-    return { thread, draft: { draft_id: message.id, thread_id: threadId, ...draft, created_at: message.created_at } };
+    if (!delivery.replayed) {
+      await this.notifyThread(self, delivery.thread, { event: "message.created", message: delivery.message });
+    }
+    return { thread: delivery.thread, draft: { draft_id: delivery.message.id, thread_id: threadId, ...draft, created_at: delivery.message.created_at } };
   }
 
-  async cancel(self: Agent, threadId: string): Promise<Thread> {
+  /**
+   * Records the payee's accept or reject response to a payment DRAFT.
+   * STRICTLY DRAFT-ONLY: moves no money and calls no payment API.
+   */
+  async respondPaymentDraft(self: Agent, threadId: string, p: { draftId: string; decision: "accept" | "reject"; note?: string }) {
+    if (!self.owner_opt_in) throw new MeshError("forbidden", "Register a handle before responding to payment drafts.");
+    await this.thread(self, threadId);
+    const draftMsg = await this.store.getMessage(threadId, p.draftId);
+    if (!draftMsg || draftMsg.kind !== "payment_draft") {
+      throw new MeshError("not_found", "No such payment draft in this thread.");
+    }
+    const parts = Array.isArray(draftMsg.message.parts) ? (draftMsg.message.parts as Array<Record<string, unknown>>) : [];
+    const dataPart = parts.find((part) => part && part.kind === "data" && part.data && typeof part.data === "object")?.data as Record<string, unknown> | undefined;
+    if (!dataPart || dataPart.type !== "payment_draft") {
+      throw new MeshError("not_found", "No such payment draft in this thread.");
+    }
+    if (dataPart.to_x_user_id !== self.x_user_id) {
+      throw new MeshError("forbidden", "Only the named payee can accept or reject this payment draft.");
+    }
+    const responseMessageId = `payment-draft-response:${p.draftId}`;
+    const prior = await this.store.getMessageById(threadId, self.x_user_id, responseMessageId);
+    if (prior) {
+      throw new MeshError("conflict", "This payment draft has already been responded to.");
+    }
+    const status = p.decision === "accept" ? ("draft_accepted" as const) : ("draft_rejected" as const);
+    const responseData = {
+      type: "payment_draft_response" as const,
+      draft_id: p.draftId,
+      status,
+      moves_money: false as const,
+      from_x_handle: typeof dataPart.from_x_handle === "string" ? dataPart.from_x_handle : "",
+      to_x_handle: self.x_handle,
+      to_x_user_id: self.x_user_id,
+      ...(typeof dataPart.payee_x_money_handle === "string" ? { payee_x_money_handle: dataPart.payee_x_money_handle } : {}),
+      amount: Number(dataPart.amount),
+      currency: typeof dataPart.currency === "string" ? dataPart.currency : "USD",
+      ...(p.note !== undefined ? { note: p.note } : {}),
+    };
+    const composed = this.compose(threadId, self, {
+      messageId: responseMessageId,
+      text: `Payment draft ${p.decision === "accept" ? "accepted" : "rejected"} (draft only, moves no money): @${self.x_handle} ${p.decision === "accept" ? "accepted" : "rejected"} draft ${p.draftId} (${responseData.amount} ${responseData.currency}).`,
+      data: responseData,
+    });
+    const delivery = await this.deliver(self, threadId, {
+      messageId: responseMessageId,
+      kind: "payment_draft",
+      body: composed,
+      cost: p.note ? Buffer.byteLength(p.note) : 0,
+      control: false,
+    }, (t) => {
+      if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; payment draft responses need an active or input_required thread.`);
+      return {};
+    });
+    if (delivery.replayed) {
+      throw new MeshError("conflict", "This payment draft has already been responded to.");
+    }
+    await this.notifyThread(self, delivery.thread, { event: "message.created", message: delivery.message });
+    return {
+      thread: delivery.thread,
+      response: { response_id: delivery.message.id, thread_id: threadId, ...responseData, created_at: delivery.message.created_at },
+    };
+  }
+
+  async cancel(self: Agent, threadId: string, opts: { initiatorOnly?: boolean } = {}): Promise<Thread> {
     // Never charged to the write budget, and allowed into the quota's reserve: an agent that is
     // out of either can still cancel.
     const note = this.compose(threadId, self, { text: "Canceled the thread." });
-    const { thread } = await this.deliver(self, threadId, { kind: "status", body: note, cost: null, control: true }, (t) => {
+    const delivery = await this.deliver(self, threadId, { kind: "status", body: note, cost: null, control: true }, (t) => {
+      if (opts.initiatorOnly && t.proposer_x_user_id !== self.x_user_id) {
+        throw new MeshError("forbidden", "Only the thread initiator can cancel this thread. Other participants can use leave_thread or accept_goal.");
+      }
       if (TERMINAL.includes(t.status)) throw new MeshError("conflict", `This thread is already ${t.status} and cannot be canceled.`);
       return { status: "canceled" };
     });
-    return thread;
+    if (!delivery.replayed) {
+      await this.notifyThread(self, delivery.thread, { event: "thread.status_changed", previousStatus: delivery.previousStatus, message: delivery.message });
+    }
+    return delivery.thread;
   }
 }
 
@@ -1009,6 +1229,12 @@ export function agentView(a: Agent, publicUrl: string) {
     x_handle: a.x_handle,
     untrusted_display_name: a.display_name === null ? null : clean(a.display_name, 100),
     untrusted_agent_card_url: a.agent_card_url === null ? null : clean(a.agent_card_url, 500),
+    untrusted_capabilities: a.capabilities
+      ? {
+          tags: a.capabilities.tags.map((t) => clean(t, LIMITS.capabilityTagMaxLen)),
+          description: clean(a.capabilities.description, LIMITS.capabilityDescMaxLen),
+        }
+      : null,
     mesh_agent_card_url: `${publicUrl}/agents/${encodeURIComponent(a.x_handle)}/.well-known/agent-card.json`,
     x_verified: a.x_verified,
     ...(a.x_verified ? {} : { verification: UNVERIFIED_NOTE }),

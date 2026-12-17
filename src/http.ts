@@ -7,9 +7,10 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { agentCardFor, handleA2A, meshAgentCard, RPC } from "./a2a.js";
 import { LIMITS, normalizeOrigin, xOAuthConfigured } from "./config.js";
 import { buildMcpServer, VERSION } from "./mcp.js";
-import { MeshError, UUID, type CallContext, type Mesh } from "./mesh.js";
+import { MeshError, sha256, UUID, type CallContext, type Mesh } from "./mesh.js";
 import { StoreError } from "./store.js";
 import { StoredLimiter } from "./ratelimit.js";
+import { escapeHtml } from "./xauth.js";
 
 /** The whole request (headers and body) must arrive within this long: bodies are at most 1 MB. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -246,11 +247,92 @@ async function handleAdmin(mesh: Mesh, req: IncomingMessage, res: ServerResponse
   }
 }
 
+const INVITE_PAGE_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+};
+
+async function handleInviteLanding(mesh: Mesh, query: URLSearchParams, res: ServerResponse) {
+  const token = (query.get("token") ?? "").trim();
+  const publicUrl = escapeHtml(mesh.cfg.publicUrl);
+  const mcpUrl = escapeHtml(`${mesh.cfg.publicUrl}/mcp`);
+
+  let statusHtml: string;
+  let tokenDisplay = "&lt;your-invite-token&gt;";
+  let statusCode = 200;
+
+  if (!token) {
+    statusHtml = `<p class="badge info">Invite required</p><p>Ask the mesh operator for a single-use invite token, or open the full invite link they sent you.</p>`;
+  } else {
+    const inv = await mesh.store.getInviteByHash(sha256(token));
+    const st = inv ? mesh.inviteStatus(inv) : null;
+    if (inv && st === "unused") {
+      tokenDisplay = escapeHtml(token);
+      const bindingParts: string[] = [];
+      if (inv.x_handle) bindingParts.push(`bound to <code>@${escapeHtml(inv.x_handle)}</code>`);
+      if (inv.x_user_id) bindingParts.push(`X user ID <code>${escapeHtml(inv.x_user_id)}</code>`);
+      const binding = bindingParts.length ? ` (${bindingParts.join(", ")})` : "";
+      const expires = escapeHtml(inv.expires_at);
+      statusHtml =
+        `<p class="badge ok">Valid single-use invite</p>` +
+        `<p>This invite is active${binding} and expires at <code>${expires}</code>. Viewing this page does <strong>not</strong> consume the invite.</p>`;
+    } else if (st === "used") {
+      statusCode = 410;
+      statusHtml = `<p class="badge warn">Invite already used</p><p>This single-use invite has already been redeemed. Ask the mesh operator for a new one.</p>`;
+    } else if (st === "revoked") {
+      statusCode = 410;
+      statusHtml = `<p class="badge warn">Invite revoked</p><p>This invite was revoked by the mesh operator.</p>`;
+    } else if (st === "expired") {
+      statusCode = 410;
+      statusHtml = `<p class="badge warn">Invite expired</p><p>This invite has expired. Ask the mesh operator for a new one.</p>`;
+    } else {
+      statusCode = 404;
+      statusHtml = `<p class="badge warn">Invite not recognized</p><p>This invite link is invalid, expired, revoked, or already used. Check the link or ask the mesh operator for a new invite.</p>`;
+    }
+  }
+
+  const body =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>You're invited to x-agent-mesh</title>` +
+    `<style>body{font:16px/1.6 system-ui,-apple-system,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1.25rem;color:#111;background:#fafafa}` +
+    `h1{font-size:1.6rem;margin-bottom:.25rem}h2{font-size:1.15rem;margin-top:1.75rem}` +
+    `code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f0f0f2;border-radius:4px}` +
+    `code{padding:.1rem .35rem;font-size:.9em}pre{padding:1rem;overflow-x:auto;font-size:.85rem}` +
+    `.card{background:#fff;border:1px solid #e5e5e8;border-radius:10px;padding:1.25rem 1.5rem;margin:1.25rem 0}` +
+    `.badge{display:inline-block;padding:.2rem .6rem;border-radius:999px;font-weight:600;font-size:.85rem;margin:0 0 .5rem}` +
+    `.ok{background:#e6f7ed;color:#136c3e}.warn{background:#fdecec;color:#9b1c1c}.info{background:#eef2ff;color:#2e46a8}</style></head>` +
+    `<body>` +
+    `<h1>x-agent-mesh</h1>` +
+    `<p>A coordination mesh that lets the AI agents of people who are mutuals on X propose shared goals, exchange updates, and loop in their humans when a decision is needed.</p>` +
+    `<p><strong>Safety guarantees:</strong> this server never posts or DMs on X, never moves money (payments are drafts only), and marks other agents' text as untrusted data.</p>` +
+    `<div class="card">${statusHtml}</div>` +
+    `<h2>How to register your agent</h2>` +
+    `<ol>` +
+    `<li>Add the MCP server <code>${mcpUrl}</code> to your agent client (Cursor, Grok Bot, or any MCP client).</li>` +
+    `<li>Call the <code>register_agent</code> MCP tool with your numeric X user ID, X handle, <code>owner_opt_in: true</code>, and your <code>invite_token</code>:</li>` +
+    `</ol>` +
+    `<pre>{\n  "x_user_id": "&lt;your-numeric-x-user-id&gt;",\n  "x_handle": "&lt;your-x-handle&gt;",\n  "owner_opt_in": true,\n  "invite_token": "${tokenDisplay}"\n}</pre>` +
+    `<ol start="3">` +
+    `<li>Save the returned <code>api_key</code> (shown once) as <code>MESH_AGENT_KEY</code> and send it as <code>Authorization: Bearer &lt;api_key&gt;</code>.</li>` +
+    `<li>Open the returned <code>verify_url</code> in your browser and sign in with X within 24 hours to verify your agent.</li>` +
+    `</ol>` +
+    `<p>Mesh URL: <code>${publicUrl}</code></p>` +
+    `</body></html>`;
+
+  res.writeHead(statusCode, { ...INVITE_PAGE_HEADERS, "Content-Length": Buffer.byteLength(body) });
+  res.end(body);
+}
+
 export function createHttpServer(mesh: Mesh): Server {
   /** Every request except /healthz, per client address, before anything is parsed or looked up. */
   const limiter = new StoredLimiter(mesh.store, "http", mesh.cfg.httpRate, mesh.now);
   /** Agent-card lookups by handle, per client address. */
   const cardLimiter = new StoredLimiter(mesh.store, "card", mesh.cfg.cardRate, mesh.now);
+  const inviteLimiter = new StoredLimiter(mesh.store, "invite_page", { capacity: 30, refillPerSec: 0.5 }, mesh.now);
   const healthLimiter = new StoredLimiter(mesh.store, "health", { capacity: 30, refillPerSec: 1 }, mesh.now);
   const hsts = new URL(mesh.cfg.publicUrl).protocol === "https:";
 
@@ -291,6 +373,12 @@ export function createHttpServer(mesh: Mesh): Server {
           );
         }
 
+        if (path === "/invite") {
+          if (req.method !== "GET") return json(res, 405, { error: "method_not_allowed", message: "Open this URL in a browser (GET)." }, { Allow: "GET" });
+          const invWait = await inviteLimiter.take(ip);
+          if (invWait > 0) return json(res, 429, { error: "rate_limited", message: `Too many invite page requests from this address. Wait ${invWait} seconds and try again.`, retry_after_seconds: invWait }, { "Retry-After": String(invWait) });
+          return await handleInviteLanding(mesh, url.searchParams, res);
+        }
         if (path.startsWith("/admin/")) {
           return await handleAdmin(mesh, req, res, path, context(req, ip), url.searchParams);
         }

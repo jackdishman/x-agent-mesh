@@ -96,7 +96,7 @@ describe("agent API over HTTP: the whole journey on an invite-only, verified-onl
     expect(found.body.mutual_count).toBe(3);
     expect(found.body.agents.map((a: any) => a.x_handle)).toEqual(["bob"]);
     expect(found.body.agents[0]).toMatchObject({ x_user_id: "2", x_verified: true, mesh_agent_card_url: "https://mesh.test/agents/bob/.well-known/agent-card.json" });
-    expect(Object.keys(found.body.agents[0]).sort()).toEqual(["mesh_agent_card_url", "untrusted_agent_card_url", "untrusted_display_name", "x_handle", "x_user_id", "x_verified"]);
+    expect(Object.keys(found.body.agents[0]).sort()).toEqual(["mesh_agent_card_url", "untrusted_agent_card_url", "untrusted_capabilities", "untrusted_display_name", "x_handle", "x_user_id", "x_verified"]);
 
     const proposed = await w.call("propose_goal", { goal: "Record the podcast next week", participant_x_user_ids: ["2"] }, { key: alice.key });
     expect(proposed.isError).toBe(false);
@@ -449,7 +449,7 @@ describe("listing mutuals", () => {
     expect(blind.body.verification_required).toContain("start_x_verification");
     expect(JSON.stringify(blind.body)).not.toContain("alice");
     // A verified caller gets no such note; and once dave verifies, the set he supplied is still remembered.
-    expect((await w.call("list_mutual_agents", lists("2"), { key: alice.key })).body.verification_required).toBeUndefined();
+    expect((await w.call("list_mutual_agents", lists("2", "4"), { key: alice.key })).body.verification_required).toBeUndefined();
     expect(await w.signIn(dave.verifyUrl!, "4", "dave")).toBe(200);
     expect((await w.call("propose_goal", { goal: "g", participant_x_user_ids: ["1"] }, { key: dave.key })).isError).toBe(false);
     expect(((await w.call("list_mutual_agents", lists("1", "2"), { key: dave.key })).body.agents as any[]).map((a) => a.x_handle).sort()).toEqual(["alice", "bob"]);

@@ -337,10 +337,28 @@ describe("tool surface", () => {
     const c = await client(mesh, { ip: "a" });
     const { tools } = await c.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["accept_goal", "escalate_to_human", "leave_thread", "list_mutual_agents", "list_threads", "post_update", "propose_goal", "propose_payment", "read_thread", "register_agent", "start_x_verification", "unlink_x_verification"],
+      [
+        "accept_goal",
+        "cancel_thread",
+        "escalate_to_human",
+        "leave_thread",
+        "list_mutual_agents",
+        "list_threads",
+        "post_update",
+        "propose_goal",
+        "propose_payment",
+        "read_thread",
+        "register_agent",
+        "respond_payment_draft",
+        "set_capabilities",
+        "set_webhook",
+        "start_x_verification",
+        "unlink_x_verification",
+        "whoami",
+      ],
     );
     for (const t of tools) {
-      const reads = ["list_mutual_agents", "list_threads", "read_thread"].includes(t.name);
+      const reads = ["list_mutual_agents", "list_threads", "read_thread", "whoami"].includes(t.name);
       expect(t.annotations?.readOnlyHint, t.name).toBe(reads);
       expect(t.annotations?.destructiveHint, t.name).toBe(!reads);
       expect(t.annotations).toMatchObject(annotationsOf(t.name));
@@ -354,7 +372,11 @@ describe("tool surface", () => {
     const mesh = newMesh();
     const c = await client(mesh, { ip: "a" });
     const { tools } = await c.listTools();
-    expect(tools.filter((t) => /pay|send_money|transfer|charge/.test(t.name)).map((t) => t.name)).toEqual(["propose_payment"]);
+    expect(tools.filter((t) => /pay|send_money|transfer|charge/.test(t.name)).map((t) => t.name).sort()).toEqual(["propose_payment", "respond_payment_draft"]);
+    for (const t of tools.filter((t) => /pay/.test(t.name))) {
+      expect(t.description ?? "").toContain("DRAFT");
+      expect((t.description ?? "").toLowerCase()).toMatch(/cannot move money|moves no money/);
+    }
     await c.close();
   });
 });
