@@ -4,10 +4,11 @@
 import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { DEFAULT_MAX_KEYS, stepBucket, type RateBucket, type RateMode, type RateRequest, type RateStore } from "./ratelimit.js";
+import { createNeonPostgresExecutor, POSTGRES_MEMORY_RATE_SCOPES, PostgresStore, type PostgresExecutor, type PostgresQueryResult, type PostgresStoreOptions } from "./postgres-store.js";
 import { SqliteStore } from "./sqlite-store.js";
 import { inviteUnavailable, normalizeIsoUtc, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, storageCapExceeded, threadBytes, UUID_RE, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
-export { SqliteStore };
+export { createNeonPostgresExecutor, POSTGRES_MEMORY_RATE_SCOPES, PostgresStore, SqliteStore, type PostgresExecutor, type PostgresQueryResult, type PostgresStoreOptions };
 export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES, threadBytes, type StoreErrorCode, type WriteOptions } from "./store-shared.js";
 
 export type ThreadStatus = "proposed" | "active" | "input_required" | "completed" | "declined" | "canceled";
@@ -160,7 +161,7 @@ export interface MessageCursor {
 }
 
 export interface Store extends RateStore {
-  readonly kind: "supabase" | "sqlite" | "memory";
+  readonly kind: "postgres" | "supabase" | "sqlite" | "memory";
   getAgentById(id: string): Promise<Agent | null>;
   listAgents(limit: number, offset: number): Promise<Agent[]>;
   writeAudit(entry: NewAuditEntry): Promise<void>;
@@ -1085,11 +1086,17 @@ export const DEFAULT_SQLITE_PATH = "./data/mesh.db";
 
 /**
  * Picks the store from the environment, and logs which (to stderr: stdout belongs to the stdio transport):
- * 1. SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY both set: SupabaseStore.
- * 2. MESH_STORE=memory: MemoryStore (lost on restart).
- * 3. Otherwise: SqliteStore at MESH_SQLITE_PATH (default ./data/mesh.db; the directory is created).
+ * 1. DATABASE_URL set: PostgresStore (Neon serverless over HTTPS; DATABASE_URL is never logged).
+ * 2. SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY both set: SupabaseStore.
+ * 3. MESH_STORE=memory: MemoryStore (lost on restart).
+ * 4. Otherwise: SqliteStore at MESH_SQLITE_PATH (default ./data/mesh.db; the directory is created).
  */
 export function createStore(env: NodeJS.ProcessEnv = process.env): Store {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (databaseUrl) {
+    console.error("[x-agent-mesh] store: Neon Postgres (DATABASE_URL is set)");
+    return new PostgresStore(databaseUrl);
+  }
   const url = env.SUPABASE_URL;
   const key = env.SUPABASE_SERVICE_ROLE_KEY;
   if (url && key) {

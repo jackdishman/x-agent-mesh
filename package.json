@@ -6,10 +6,16 @@
   "type": "module",
   "license": "MIT",
   "author": "Jack Dishman",
-  "engines": { "node": ">=22.5" },
-  "bin": { "x-agent-mesh-stdio": "dist/stdio.js" },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "bin": {
+    "x-agent-mesh-stdio": "dist/stdio.js"
+  },
   "scripts": {
     "build": "tsc",
+    "db:cutover:neon": "node scripts/cutover-sqlite-to-neon.mjs",
+    "db:migrate:neon": "node scripts/migrate-neon.mjs",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "stdio": "node dist/stdio.js",
@@ -18,10 +24,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@neondatabase/serverless": "1.2.2",
     "@supabase/supabase-js": "2.119.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
     "@types/node": "26.6.6",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
