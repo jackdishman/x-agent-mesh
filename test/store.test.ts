@@ -1,11 +1,12 @@
 import { chmodSync, statSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { testConfig } from "../src/config.js";
 import { Mesh } from "../src/mesh.js";
 import { createStore, MemoryStore, SqliteStore, type NewAgent, type Store } from "../src/store.js";
 import { activeThread, call } from "./helpers.js";
+import { createPGliteHarness, type PGliteHarness } from "./pglite-harness.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "x-agent-mesh-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -46,15 +47,30 @@ const newAgent = (id: string, handle: string, over: Partial<NewAgent> = {}): New
   ...over,
 });
 
-const STORES: [string, () => Store][] = [
+let pgHarness: PGliteHarness | undefined;
+beforeAll(async () => {
+  pgHarness = await createPGliteHarness();
+});
+afterAll(async () => {
+  await pgHarness?.close();
+});
+
+const STORES: [string, () => Promise<Store> | Store][] = [
   ["MemoryStore", () => new MemoryStore()],
   ["SqliteStore (:memory:)", () => new SqliteStore(":memory:")],
   ["SqliteStore (file)", () => new SqliteStore(tmpFile())],
+  [
+    "PostgresStore (PGlite)",
+    async () => {
+      await pgHarness!.reset();
+      return pgHarness!.store;
+    },
+  ],
 ];
 
 describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   it("does not reclaim or retire a registration that rotated after the hold check", async () => {
-    const store = make();
+    const store = await make();
     const a = await store.insertAgent(newAgent("1", "alice"));
     await store.updateAgent("1", { created_at: new Date().toISOString(), api_key_hash: "rotated" });
     expect(await store.reclaimAgent("1", newAgent("1", "other"), a.updated_at)).toBeNull();
@@ -63,7 +79,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("rejects a stale key rotation after an operator revoked the key", async () => {
-    const s = make();
+    const s = await make();
     const a = await s.insertAgent(newAgent("1", "alice"));
     await s.updateAgent("1", { api_key_hash: null });
     await expect(s.updateAgent("1", { api_key_hash: "replacement" }, a.updated_at)).rejects.toMatchObject({ code: "stale_agent" });
@@ -71,7 +87,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("stores agents and finds them by id, handle (any case) and key hash", async () => {
-    const s = make();
+    const s = await make();
     const a = await s.insertAgent(newAgent("1", "Alice_A", { display_name: "Alice", agent_card_url: "https://a.example/card.json" }));
     expect(a).toMatchObject({ x_user_id: "1", x_handle: "Alice_A", display_name: "Alice", agent_card_url: "https://a.example/card.json", owner_opt_in: true, x_verified: false, api_key_hash: "hash-1" });
     expect(a.id).toMatch(/^[0-9a-f-]{36}$/);
@@ -89,7 +105,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("persists x_verified through updateAgent and leaves it alone otherwise", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     expect((await s.updateAgent("1", { x_verified: true, x_handle: "Alice2" })).x_verified).toBe(true);
     expect(await s.getAgentByXUserId("1")).toMatchObject({ x_verified: true, x_handle: "Alice2" });
@@ -98,14 +114,14 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("refuses a second agent with the same x_user_id", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     await expect(s.insertAgent(newAgent("1", "alice2"))).rejects.toThrow();
     expect((await s.getAgentByXUserId("1"))!.x_handle).toBe("alice");
   });
 
   it("updates an agent, leaving unpatched fields alone", async () => {
-    const s = make();
+    const s = await make();
     const a = await s.insertAgent(newAgent("1", "alice", { display_name: "Alice" }));
     const b = await s.updateAgent("1", { owner_opt_in: false, opted_in_at: null, api_key_hash: "rotated" });
     expect(b).toMatchObject({ id: a.id, x_handle: "alice", display_name: "Alice", owner_opt_in: false, opted_in_at: null, api_key_hash: "rotated", created_at: a.created_at });
@@ -116,7 +132,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("getOptedInAgents returns only opted-in agents among the ids asked for", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     await s.insertAgent(newAgent("2", "bob", { owner_opt_in: false, opted_in_at: null }));
     await s.insertAgent(newAgent("3", "carol"));
@@ -129,7 +145,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("stores threads, with compare-and-set updates", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     const t = await s.insertThread({ goal: "Plan the meetup", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
     expect(t).toMatchObject({ goal: "Plan the meetup", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
@@ -153,7 +169,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("only one of two concurrent compare-and-set updates wins", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     const t = await s.insertThread({ goal: "g", proposer_x_user_id: "1", participants: ["1", "2", "3"], accepted_by: ["1"], status: "proposed" });
     const [a, b] = await Promise.all([
@@ -165,7 +181,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("lists a participant's threads, most recently updated first, optionally by status", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     const t1 = await s.insertThread({ goal: "one", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
     const t2 = await s.insertThread({ goal: "two", proposer_x_user_id: "1", participants: ["1", "3"], accepted_by: ["1"], status: "proposed" });
@@ -182,7 +198,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("caps a thread list at 100", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     for (let i = 0; i < 103; i++) await s.insertThread({ goal: `g${i}`, proposer_x_user_id: "1", participants: ["1"], accepted_by: ["1"], status: "proposed" });
     const list = await s.listThreadsFor("1");
@@ -191,7 +207,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("stores messages and returns the latest N, oldest first", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     const t = await s.insertThread({ goal: "g", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
     const other = await s.insertThread({ goal: "h", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
@@ -215,7 +231,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("returns copies: changing a result does not change the store", async () => {
-    const s = make();
+    const s = await make();
     await s.insertAgent(newAgent("1", "alice"));
     const t = await s.insertThread({ goal: "g", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" });
     t.participants.push("666");
@@ -224,7 +240,7 @@ describe.each(STORES)("Store behaviour: %s", (_name, make) => {
   });
 
   it("runs the whole mesh flow (register, propose, accept, update, read)", async () => {
-    const mesh = new Mesh(make(), testConfig());
+    const mesh = new Mesh(await make(), testConfig());
     const { alice, bob, threadId } = await activeThread(mesh);
     const posted = await call(mesh, bob.ctx, "post_update", { thread_id: threadId, text: "Booked the room" });
     expect(posted.isError).toBe(false);

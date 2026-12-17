@@ -85,13 +85,13 @@ describe("plugin files", () => {
   });
 
   it("no source file can move money or post to X", () => {
-    // The server has no payment client and no X write path: it imports only the MCP SDK, supabase-js, zod and node
+    // The server has no payment client and no X write path: it imports only the MCP SDK, Neon serverless, supabase-js, zod and node
     // builtins, and only xauth.ts calls fetch, to exactly two X endpoints (token exchange and "who am I").
     const dir = join(root, "src");
     for (const f of readdirSync(dir)) {
       const src = readFileSync(join(dir, f), "utf8");
       const imports = [...src.matchAll(/from "([^"]+)"/g)].map((m) => m[1]!);
-      for (const i of imports) expect(i, `${f} imports ${i}`).toMatch(/^(\.\/|node:|@modelcontextprotocol\/sdk\/|@supabase\/supabase-js$|zod$)/);
+      for (const i of imports) expect(i, `${f} imports ${i}`).toMatch(/^(\.\/|node:|@modelcontextprotocol\/sdk\/|@neondatabase\/serverless$|@supabase\/supabase-js$|zod$)/);
       if (f !== "xauth.ts") expect(src, f).not.toMatch(/\bfetch\(/);
     }
     const xauth = readFileSync(join(dir, "xauth.ts"), "utf8");
