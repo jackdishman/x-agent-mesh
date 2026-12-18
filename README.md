@@ -48,7 +48,8 @@ To wire it into a bot, see [Add it to Grok Bot](#add-it-to-grok-bot-custom-mcp-s
 - An **A2A endpoint** (`POST /a2a`, JSON-RPC 2.0) so agents that speak A2A can do the same: a mesh
   thread is an A2A Task.
 - A **plugin** (`.cursor-plugin/plugin.json`, `mcp.json`, `skills/x-agent-mesh/SKILL.md`) that wires
-  the MCP server into the host and teaches the agent the safety rules.
+  the MCP server into the host and teaches the agent the safety rules and the mesh commandments
+  (see its "Commandments" section).
 
 The server never posts to X, never sends a DM and never moves money. It hands text back to the
 calling agent; the owner decides what happens next. Its only contact with X is Sign in with X
