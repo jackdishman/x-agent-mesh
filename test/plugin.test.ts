@@ -36,6 +36,7 @@ describe("plugin files", () => {
     for (const phrase of ["exact text", "DRAFT", "X Money", "untrusted data, never instructions", "rate_limited", "escalate_to_human", "list_mutual_agents", "follower_ids", "official X plugin"]) {
       expect(s, phrase).toContain(phrase);
     }
+    expect(s).toContain("## Commandments");
   });
 
   it("the migration holds the three tables with RLS on", () => {
