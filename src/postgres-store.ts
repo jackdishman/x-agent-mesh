@@ -618,10 +618,16 @@ export class PostgresStore implements Store {
     return res.rowCount ?? 0;
   }
 
-  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
+  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; maxAnonPending?: number; maxPerTicket?: number; nowIso?: string }) {
     await this.query(
-      "select mesh_put_oauth_state($1::jsonb, $2, $3::timestamptz)",
-      [JSON.stringify(state), opts?.maxPending ?? 2_000, opts?.nowIso ?? null],
+      "select mesh_put_oauth_state($1::jsonb, $2, $3::timestamptz, $4, $5)",
+      [
+        JSON.stringify(state),
+        opts?.maxPending ?? 2_000,
+        opts?.nowIso ?? null,
+        opts?.maxAnonPending ?? 50,
+        opts?.maxPerTicket ?? 5,
+      ],
     );
   }
 

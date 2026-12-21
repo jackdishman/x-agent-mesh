@@ -971,22 +971,42 @@ export class SqliteStore implements Store {
     return Number(this.run(() => this.db.prepare("delete from mesh_verify_tickets where expires_at <= ?").run(beforeIso)).changes);
   }
 
-  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
+  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; maxAnonPending?: number; maxPerTicket?: number; nowIso?: string }) {
     this.tx(() => {
-      const max = opts?.maxPending ?? 2_000;
-      let count = Number(this.must("select count(*) as n from mesh_oauth_states").n);
-      if (count >= max) {
-        if (opts?.nowIso) {
-          this.db.prepare("delete from mesh_oauth_states where expires_at <= ?").run(opts.nowIso);
-          count = Number(this.must("select count(*) as n from mesh_oauth_states").n);
-        }
-        if (count >= max) {
-          // Drop unbound ("who am I") states first, oldest first; then oldest bound states.
+      const maxTicketed = opts?.maxPending ?? 2_000;
+      const maxAnon = opts?.maxAnonPending ?? 50;
+      const maxPerTicket = opts?.maxPerTicket ?? 5;
+      this.db.prepare("delete from mesh_oauth_states where state_hash = ?").run(state.state_hash);
+      if (opts?.nowIso) {
+        this.db.prepare("delete from mesh_oauth_states where expires_at <= ?").run(opts.nowIso);
+      }
+      if (state.ticket_hash === null) {
+        // Anonymous sign-ins have a small separate cap and NEVER evict ticketed verification flows.
+        const anonCount = Number(this.must("select count(*) as n from mesh_oauth_states where ticket_hash is null").n);
+        if (anonCount >= maxAnon) {
           this.db.prepare(
             `delete from mesh_oauth_states where rowid in (
-               select rowid from mesh_oauth_states order by case when ticket_hash is null then 0 else 1 end asc, rowid asc limit ?
+               select rowid from mesh_oauth_states where ticket_hash is null order by rowid asc limit ?
              )`,
-          ).run(count - max + 1);
+          ).run(anonCount - maxAnon + 1);
+        }
+      } else {
+        // Cap pending states per ticket so one ticket cannot flood the ticketed pool.
+        const perTicketCount = Number(this.must("select count(*) as n from mesh_oauth_states where ticket_hash = ?", state.ticket_hash).n);
+        if (perTicketCount >= maxPerTicket) {
+          this.db.prepare(
+            `delete from mesh_oauth_states where rowid in (
+               select rowid from mesh_oauth_states where ticket_hash = ? order by rowid asc limit ?
+             )`,
+          ).run(state.ticket_hash, perTicketCount - maxPerTicket + 1);
+        }
+        const ticketedCount = Number(this.must("select count(*) as n from mesh_oauth_states where ticket_hash is not null").n);
+        if (ticketedCount >= maxTicketed) {
+          this.db.prepare(
+            `delete from mesh_oauth_states where rowid in (
+               select rowid from mesh_oauth_states where ticket_hash is not null order by rowid asc limit ?
+             )`,
+          ).run(ticketedCount - maxTicketed + 1);
         }
       }
       this.db.prepare(

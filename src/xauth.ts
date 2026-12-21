@@ -41,6 +41,8 @@ export const TICKET_TTL_MS = 15 * 60_000;
 export const STATE_TTL_MS = 10 * 60_000;
 const MAX_TICKETS = 10_000;
 const MAX_PENDING = 2_000;
+const MAX_PENDING_ANON = 50;
+const MAX_PENDING_PER_TICKET = 5;
 const MAX_LIVE_MUTUAL_ENTRIES = 50_000;
 const MAX_FOLLOWS_BACKOFF_ENTRIES = 10_000;
 const DEFAULT_TOKEN_EXPIRES_IN_SEC = 7200;
@@ -67,9 +69,15 @@ export type LiveMutualFallbackReason =
   | "upstream_error";
 
 export type LiveMutualCheckResult =
-  | { status: "mutual"; cached: boolean }
-  | { status: "not_mutual"; cached: boolean }
+  | { status: "mutual"; cached: boolean; source: "x_live" | "x_live_cache"; expiresAt: string }
+  | { status: "not_mutual"; cached: boolean; source: "x_live" | "x_live_cache"; expiresAt: string }
   | { status: "fallback"; reason: LiveMutualFallbackReason };
+
+export type XTokenStatus = {
+  status: "unconfigured" | "unverified" | "active" | "expired" | "missing_scope" | "no_token";
+  expiresAt: string | null;
+  note?: string;
+};
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const token = () => randomBytes(32).toString("base64url"); // 43 characters, 256 bits
@@ -195,6 +203,10 @@ export class XAuth {
       ticketHash = h;
       agentId = k.agent_id;
       xUserId = k.x_user_id;
+    } else if (!this.cfg.allowAnonymousXLogin) {
+      return page(403, "Verification link required", [
+        "Anonymous X sign-in is disabled on this mesh. Open the verify_url from your agent instead.",
+      ]);
     }
 
     const state = token();
@@ -211,7 +223,7 @@ export class XAuth {
         expires_at: new Date(t + STATE_TTL_MS).toISOString(),
         created_at: new Date(t).toISOString(),
       },
-      { maxPending: MAX_PENDING, nowIso: new Date(t).toISOString() },
+      { maxPending: MAX_PENDING, maxAnonPending: MAX_PENDING_ANON, maxPerTicket: MAX_PENDING_PER_TICKET, nowIso: new Date(t).toISOString() },
     );
 
     const { clientId, redirectUri, scopes } = this.cfg.xOAuth;
@@ -419,7 +431,7 @@ export class XAuth {
     const [userA, userB] = self.x_user_id < targetXUserId ? [self.x_user_id, targetXUserId] : [targetXUserId, self.x_user_id];
     const cached = await this.store.getLiveMutual(userA, userB);
     if (cached && t < Date.parse(cached.expires_at)) {
-      return { status: cached.is_mutual ? "mutual" : "not_mutual", cached: true };
+      return { status: cached.is_mutual ? "mutual" : "not_mutual", cached: true, source: "x_live_cache", expiresAt: cached.expires_at };
     }
     if (opts?.cacheOnly) {
       return { status: "fallback", reason: "upstream_error" };
@@ -449,7 +461,77 @@ export class XAuth {
       { user_a: userA, user_b: userB, is_mutual: result.isMutual, checked_at: nowIso, expires_at: expiresIso },
       { maxEntries: MAX_LIVE_MUTUAL_ENTRIES, nowIso },
     );
-    return { status: result.isMutual ? "mutual" : "not_mutual", cached: false };
+    return { status: result.isMutual ? "mutual" : "not_mutual", cached: false, source: "x_live", expiresAt: expiresIso };
+  }
+
+  /**
+   * Authoritative mutual-follow check using either party's valid X OAuth token (or a fresh
+   * server-verified cache entry). Because mutual follow is symmetric, if `self` cannot check
+   * (e.g. expired token) and `target` is a verified agent with a valid token, `target`'s token
+   * is tried before returning `self`'s fallback reason.
+   */
+  async checkMutualFollowEither(
+    self: Agent,
+    target: Agent | null,
+    targetXUserId: string,
+    opts?: { cacheOnly?: boolean; tryTarget?: boolean },
+  ): Promise<LiveMutualCheckResult> {
+    const primary = await this.checkMutualFollow(self, targetXUserId, opts);
+    if (primary.status !== "fallback" || opts?.cacheOnly || !opts?.tryTarget) return primary;
+    const callerTokenIssue =
+      primary.reason === "no_token" ||
+      primary.reason === "missing_scope" ||
+      primary.reason === "expired" ||
+      primary.reason === "unauthorized";
+    if (callerTokenIssue && target && target.x_verified && target.x_user_id === targetXUserId) {
+      const secondary = await this.checkMutualFollow(target, self.x_user_id);
+      if (secondary.status !== "fallback") return secondary;
+    }
+    return primary;
+  }
+
+  /** Summarizes the agent's X OAuth token state for live mutual checks (used in whoami and strict-mode errors). */
+  getTokenStatus(self: Agent): XTokenStatus {
+    if (!this.configured) {
+      return { status: "unconfigured", expiresAt: null };
+    }
+    if (!self.x_verified) {
+      return {
+        status: "unverified",
+        expiresAt: null,
+        note: "Agent is not X-verified. Call start_x_verification and have your owner sign in with X.",
+      };
+    }
+    if (!self.x_oauth_token_enc) {
+      if (self.x_oauth_scopes && !hasScope(self.x_oauth_scopes, "follows.read")) {
+        return {
+          status: "missing_scope",
+          expiresAt: self.x_oauth_expires_at,
+          note: "X verification is missing the follows.read scope. Call start_x_verification and have your owner sign in with X again to enable live mutual checks.",
+        };
+      }
+      return {
+        status: "no_token",
+        expiresAt: null,
+        note: "No active X token stored for live mutual checks. Call start_x_verification and have your owner sign in with X again.",
+      };
+    }
+    if (!hasScope(self.x_oauth_scopes, "follows.read")) {
+      return {
+        status: "missing_scope",
+        expiresAt: self.x_oauth_expires_at,
+        note: "X verification is missing the follows.read scope. Call start_x_verification and have your owner sign in with X again to enable live mutual checks.",
+      };
+    }
+    const expiresMs = self.x_oauth_expires_at ? Date.parse(self.x_oauth_expires_at) : NaN;
+    if (!Number.isFinite(expiresMs) || this.now() >= expiresMs) {
+      return {
+        status: "expired",
+        expiresAt: self.x_oauth_expires_at,
+        note: "X check expired, reconnect: your X OAuth token has expired. Call start_x_verification and have your owner sign in with X again.",
+      };
+    }
+    return { status: "active", expiresAt: self.x_oauth_expires_at };
   }
 
   private isFollowsBackedOff(agentId: string, nowMs: number): boolean {

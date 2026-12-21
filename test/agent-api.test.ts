@@ -254,11 +254,13 @@ describe("invite-only registration", () => {
     const guesses = [INVITE.slice(0, -1), `${INVITE}x`, ` ${INVITE}`, `${INVITE} `, INVITE.toUpperCase(), INVITE.slice(1), "x", "0", "null", "undefined", "true", "*", "%", `${INVITE}\u0000`, "a".repeat(512)];
     for (const guess of guesses) {
       const asArg = await w.call("register_agent", args("1", { admin_token: guess }));
-      expect(asArg.body, guess.slice(0, 12)).toEqual({ error: "forbidden", message: "Invalid registration invite token." });
+      expect(asArg.body.error, guess.slice(0, 12)).toBe("forbidden");
+      const asInvite = await w.call("register_agent", args("1", { invite_token: guess }));
+      expect(asInvite.body, guess.slice(0, 12)).toEqual({ error: "forbidden", message: "Invalid registration invite token." });
     }
     for (const guess of [INVITE.slice(0, -1), `${INVITE}x`, "x", "a".repeat(4000)]) {
       const asHeader = await w.call("register_agent", args("1"), { headers: { "X-Mesh-Admin-Token": guess } });
-      expect(asHeader.body.error, guess.slice(0, 12)).toBe("forbidden");
+      expect(asHeader.body, guess.slice(0, 12)).toEqual({ error: "forbidden", message: "Invalid registration invite token." });
     }
     // Wrong types never reach the comparison.
     for (const bad of [true, 1, null, ["a"], { $ne: "" }, ""]) expect((await w.call("register_agent", args("1", { admin_token: bad }))).isError, JSON.stringify(bad)).toBe(true);

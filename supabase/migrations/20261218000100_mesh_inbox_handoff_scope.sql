@@ -30,6 +30,7 @@ create table if not exists public.mesh_thread_seen (
 );
 alter table public.mesh_thread_seen enable row level security;
 revoke all on public.mesh_thread_seen from anon, authenticated;
+grant select, insert, update, delete on public.mesh_thread_seen to service_role;
 
 create or replace function public.mesh_mark_seen(p_x_user_id text, p_thread_ids uuid[], p_seen_at timestamptz)
 returns void language sql set search_path = '' as $$

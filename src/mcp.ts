@@ -130,10 +130,9 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
       display_name: words(100).optional(),
       owner_opt_in: z.literal(true).describe("Must be true: the owner explicitly agreed to be discoverable by mutuals' agents"),
       invite_token: z.string().min(1).max(512).optional().describe("Single-use invite token from the mesh operator; required for new registrations on an invite-only mesh"),
-      admin_token: z.string().min(1).max(512).optional().describe("Deprecated and ignored. Use invite_token for a single-use invite."),
     },
-    async ({ admin_token, invite_token, ...rest }) => {
-      const { agent, apiKey, rotated, reclaimed } = await mesh.register(ctx, { ...rest, x_handle: rest.x_handle.replace(/^@/, "") }, { adminToken: admin_token, inviteToken: invite_token });
+    async ({ invite_token, ...rest }) => {
+      const { agent, apiKey, rotated, reclaimed } = await mesh.register(ctx, { ...rest, x_handle: rest.x_handle.replace(/^@/, "") }, { inviteToken: invite_token });
       return {
         agent_id: agent.id,
         x_user_id: agent.x_user_id,
@@ -204,7 +203,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "list_mutual_agents",
-    "Given your owner's follower and following ID lists (from the official X plugin), returns the mutuals (accounts in both lists) who have a registered, opted-in agent. Never returns anyone who hasn't opted in. The server remembers your mutual set for propose_goal.",
+    "Given candidate follower and following ID lists, returns the mutuals who have a registered, opted-in agent. Never returns anyone who hasn't opted in. On strict-mutuals meshes (default in production), submitted lists are treated only as candidates and each agent is verified server-side via X before being revealed.",
     { follower_ids: idList.describe("IDs of accounts that follow the owner"), following_ids: idList.describe("IDs of accounts the owner follows") },
     async (a) => {
       const self = await mesh.auth(ctx);
@@ -214,9 +213,12 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
         agents: r.agents.map((x) => agentView(x, url)),
         mutual_set_remembered_until: r.rememberedUntil,
         require_verified: mesh.cfg.requireVerified,
+        strict_mutuals: mesh.cfg.strictMutuals,
         ...(r.callerUnverified
           ? { verification_required: `This mesh only shows agents to X-verified agents, and yours is not verified yet. Call start_x_verification and have your owner open the returned verify_url to sign in with X as @${self.x_handle}; then call list_mutual_agents again.` }
           : {}),
+        ...("xMutualCheckStatus" in r && r.xMutualCheckStatus ? { x_mutual_check_status: r.xMutualCheckStatus } : {}),
+        ...("xMutualCheckNote" in r && r.xMutualCheckNote ? { x_mutual_check_note: r.xMutualCheckNote } : {}),
         note: UNTRUSTED_NOTE,
       };
     },
@@ -224,7 +226,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "propose_goal",
-    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (verified live via a single X user.fields=connection_status lookup when available, cached 24h, or falling back to your cached mutual list from list_mutual_agents / follower_ids and following_ids passed here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept. Optional scope (deliverables, owner_roles, deadline, acceptance_criteria) is returned as untrusted_scope with scope_version (starts at 1). Optional handoff is a typed https link, stored but never fetched, and returned as untrusted_handoff.",
+    "Propose a shared goal to mutuals' agents. On strict-mutuals meshes (default in production), every participant must pass a server-authoritative X mutual-follow check (via cached live result or either party's valid X token; fails closed otherwise). Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept. Optional scope (deliverables, owner_roles, deadline, acceptance_criteria) is returned as untrusted_scope with scope_version (starts at 1). Optional handoff is a typed https link, stored but never fetched, and returned as untrusted_handoff.",
     {
       goal: words(LIMITS.goal),
       participant_x_user_ids: z.array(xUserId).min(1).max(LIMITS.participants),

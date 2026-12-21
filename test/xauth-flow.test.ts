@@ -576,30 +576,31 @@ describe("limits on sign-in starts and on what is kept in memory", () => {
       expect((await mesh.xauth.login(new URLSearchParams(), `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`)).status).toBe(302);
       expect(pendingOf(mesh).size).toBeLessThanOrEqual(2000);
     }
-    expect(pendingOf(mesh).size).toBe(2000);
+    // Anonymous sign-ins are capped at 50 separately from the 2000 ticketed pool.
+    expect(pendingOf(mesh).size).toBe(51);
     expect([...pendingOf(mesh).values()].filter((p) => p.ticket_hash)).toHaveLength(1);
     expect((await callback(base, { code: "c", state: owner.state }, owner.cookie)).status).toBe(200);
     expect((await mesh.store.getAgentByXUserId("1"))!.x_verified).toBe(true);
 
     // Expired sign-ins are swept before anything live is dropped.
-    await mesh.xauth.login(new URLSearchParams(), "10.9.9.8"); // back to 2000
-    expect(pendingOf(mesh).size).toBe(2000);
+    await mesh.xauth.login(new URLSearchParams(), "10.9.9.8"); // back to 50 anon
+    expect(pendingOf(mesh).size).toBe(50);
     t += STATE_TTL_MS + 1;
     await mesh.xauth.login(new URLSearchParams(), "10.9.9.9");
     expect(pendingOf(mesh).size).toBe(1);
   });
 
-  it("when every pending sign-in belongs to a verify link, the oldest gives way", async () => {
+  it("caps pending sign-ins per ticket at 5 so one verify link cannot flood the ticketed pool", async () => {
     const mesh = newMesh({ xOAuth });
     const a = await registered(mesh);
     const ticket = new URLSearchParams({ ticket: new URL(a.verifyUrl).searchParams.get("ticket")! });
     const states: string[] = [];
-    for (let i = 0; i < 2003; i++) {
-      const out = await mesh.xauth.login(ticket, `10.1.${(i >> 8) & 255}.${i & 255}`);
+    for (let i = 0; i < 8; i++) {
+      const out = await mesh.xauth.login(ticket, `10.1.0.${i + 1}`);
       states.push(new URL(out.headers.Location!).searchParams.get("state")!);
     }
     const kept = pendingOf(mesh);
-    expect(kept.size).toBe(2000);
+    expect(kept.size).toBe(5);
     const has = (state: string) => kept.has(createHash("sha256").update(state).digest("hex"));
     expect(states.slice(0, 3).map(has)).toEqual([false, false, false]);
     expect(has(states[3]!)).toBe(true);

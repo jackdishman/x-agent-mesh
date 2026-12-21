@@ -11,7 +11,7 @@ import { clean, cleanData } from "./untrusted.js";
 import { HandoffError, handoffOf, handoffPart, isHandoffPart, untrustedHandoff, validateHandoff, type Handoff } from "./handoff.js";
 import { MAX_COUNTERS_PER_THREAD, ScopeError, untrustedScope, validateScope, type Scope } from "./scope.js";
 import { generateWebhookSecret, WebhookDispatcher, type WebhookDispatcherOptions, type WebhookEventType } from "./webhook.js";
-import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth } from "./xauth.js";
+import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth , type LiveMutualFallbackReason } from "./xauth.js";
 
 export type MeshErrorCode = "unauthorized" | "forbidden" | "not_found" | "invalid" | "conflict" | "rate_limited" | "quota_exceeded";
 
@@ -413,6 +413,7 @@ export class Mesh {
       x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null,
       created_at: new Date(this.now()).toISOString(),
     }, self.updated_at));
+    this.webhooks.clearStatus(self.x_user_id);
     await this.xauth.invalidate(self.id);
     await this.forgetMutuals(self.x_user_id);
     return { agent_id: self.id, x_verified: false, x_handle: null };
@@ -421,6 +422,8 @@ export class Mesh {
   /** Returns the calling agent's identity, verification state, capabilities, webhook status, and storage/rate limits. */
   whoami(self: Agent) {
     const handle = self.x_handle.startsWith("~") ? null : self.x_handle;
+    const tokenStatus = this.xauth.getTokenStatus(self);
+    const whStatus = this.webhooks.getStatus(self.x_user_id);
     return {
       agent_id: self.id,
       x_user_id: self.x_user_id,
@@ -428,11 +431,21 @@ export class Mesh {
       display_name: self.display_name,
       owner_opt_in: self.owner_opt_in,
       x_verified: self.x_verified,
+      x_mutual_check: {
+        strict: this.cfg.strictMutuals,
+        status: tokenStatus.status,
+        token_expires_at: tokenStatus.expiresAt,
+        ...(tokenStatus.note ? { note: tokenStatus.note } : {}),
+      },
       mesh_agent_card_url: self.owner_opt_in && handle
         ? `${this.cfg.publicUrl}/agents/${encodeURIComponent(handle)}/.well-known/agent-card.json`
         : null,
       capabilities: self.capabilities,
-      webhook: { configured: Boolean(self.webhook_url), url: self.webhook_url },
+      webhook: {
+        configured: Boolean(self.webhook_url),
+        url: self.webhook_url,
+        ...(whStatus ? { last_delivery: whStatus } : {}),
+      },
       storage: this.storage(self),
       limits: {
         agent_rate_per_min: Math.round(this.cfg.agentRate.refillPerSec * 60),
@@ -471,6 +484,7 @@ export class Mesh {
   /** Register an HTTPS opt-in webhook URL (returns HMAC secret once) or disable webhooks with null. */
   async setWebhook(self: Agent, url: string | null) {
     if (url === null) {
+      this.webhooks.clearStatus(self.x_user_id);
       await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: null, webhook_secret: null }, self.updated_at));
       return { webhook_url: null, disabled: true };
     }
@@ -840,16 +854,117 @@ export class Mesh {
     }
   }
 
-  /** Intersects the two lists, remembers the mutual set for the caller, and returns the opted-in registered agents in it. `ip`: the caller's address, for the per-address budget. */
+  private strictMutualError(reason: LiveMutualFallbackReason, self: Agent): MeshError {
+    if (reason === "expired") {
+      return new MeshError(
+        "forbidden",
+        "X check expired, reconnect: your X OAuth token has expired and no fresh server-verified mutual result exists. Call start_x_verification and have your owner sign in with X again.",
+      );
+    }
+    if (reason === "missing_scope") {
+      return new MeshError(
+        "forbidden",
+        "X verification is missing the follows.read scope required for server-verified mutual checks. Call start_x_verification and have your owner re-verify with X.",
+      );
+    }
+    if (reason === "no_token" || reason === "unauthorized") {
+      return new MeshError(
+        "forbidden",
+        "Re-verify with X: no valid X OAuth token is available for server-verified mutual checks. Call start_x_verification and have your owner sign in with X again.",
+      );
+    }
+    if (reason === "not_verified") {
+      return new MeshError(
+        "forbidden",
+        `This mesh requires X-verified agents and yours is not verified. Call start_x_verification and have your owner open the returned verify_url to sign in with X as @${self.x_handle}.`,
+      );
+    }
+    return new MeshError(
+      "forbidden",
+      "Could not verify mutual-follow status with X right now (X API unavailable or rate-limited). Try again shortly, or call start_x_verification to refresh your X connection.",
+    );
+  }
+
+  /**
+   * Intersects the two lists and returns opted-in registered agents in it.
+   * When `strictMutuals` is enabled (default in production with MESH_REQUIRE_VERIFIED=1),
+   * caller-supplied lists are treated strictly as candidates and agents are revealed ONLY after
+   * a fresh server-verified X mutual-follow check (using either party's valid token or cache).
+   */
   async listMutuals(self: Agent, followerIds: string[], followingIds: string[], ip?: string) {
     const ids = this.intersect(self, followerIds, followingIds);
     await this.chargeMutuals(self, ids, ip);
-    await this.rememberMutuals(self, ids);
-    // On a verified-only mesh an unverified caller is shown nobody (README: it "cannot see mutuals"):
+    const rememberedUntil = new Date(this.now() + this.cfg.mutualTtlMs).toISOString();
+    // On a verified-only or strict-mutuals mesh an unverified caller is shown nobody:
     // otherwise any invited key could look up which X ids have agents here before proving who it is.
-    const callerUnverified = this.cfg.requireVerified && !self.x_verified;
-    const agents = callerUnverified ? [] : (await this.store.getOptedInAgents([...ids])).filter((a) => ids.has(a.x_user_id) && this.usable(a));
-    return { mutualCount: ids.size, agents, callerUnverified, rememberedUntil: new Date(this.now() + this.cfg.mutualTtlMs).toISOString() };
+    const callerUnverified = (this.cfg.requireVerified || this.cfg.strictMutuals) && !self.x_verified;
+    if (callerUnverified) {
+      if (!this.cfg.strictMutuals) {
+        await this.rememberMutuals(self, ids);
+        return { mutualCount: ids.size, agents: [] as Agent[], callerUnverified: true, rememberedUntil };
+      }
+      // Strict mode never treats this list as mutual proof, but still remembers it so that
+      // re-sending the same list is free (chargeMutuals dedup only).
+      await this.rememberMutuals(self, ids);
+      return { mutualCount: 0, agents: [] as Agent[], callerUnverified: true, rememberedUntil };
+    }
+    if (this.cfg.strictMutuals) {
+      const candidates = (await this.store.getOptedInAgents([...ids])).filter((a) => ids.has(a.x_user_id) && this.usable(a));
+      const verified: Agent[] = [];
+      let anyFallback = false;
+      const X_MUTUAL_CONCURRENCY = 4;
+      const isOutage = (res: Awaited<ReturnType<XAuth["checkMutualFollow"]>>) =>
+        res.status === "fallback" &&
+        (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited");
+      const results = await Promise.all(
+        candidates.map((c) => this.xauth.checkMutualFollowEither(self, c, c.x_user_id, { cacheOnly: true })),
+      );
+      const uncached: number[] = [];
+      for (let i = 0; i < results.length; i++) {
+        if (results[i]!.status === "fallback") uncached.push(i);
+      }
+      let xUnavailable = false;
+      for (let pos = 0; pos < uncached.length && !xUnavailable; pos += X_MUTUAL_CONCURRENCY) {
+        const batch = uncached.slice(pos, pos + X_MUTUAL_CONCURRENCY);
+        const batchRes = await Promise.all(
+          batch.map((idx) => {
+            const c = candidates[idx]!;
+            return this.xauth.checkMutualFollowEither(self, c, c.x_user_id, { tryTarget: true });
+          }),
+        );
+        for (let j = 0; j < batchRes.length; j++) {
+          const res = batchRes[j]!;
+          results[batch[j]!] = res;
+          if (isOutage(res)) xUnavailable = true;
+        }
+      }
+      for (let i = 0; i < candidates.length; i++) {
+        const res = results[i]!;
+        if (res.status === "mutual") verified.push(candidates[i]!);
+        else if (res.status === "fallback") anyFallback = true;
+      }
+      // Remember the caller's candidate list ONLY for charge deduplication. In strict mode the
+      // remembered set is never read as mutual proof: propose() ignores it and the agents returned
+      // above come solely from server-verified X mutual checks.
+      await this.rememberMutuals(self, ids);
+      const tokenStatus = this.xauth.getTokenStatus(self);
+      const needsNotice = tokenStatus.status !== "active" || anyFallback;
+      return {
+        mutualCount: verified.length,
+        agents: verified,
+        callerUnverified: false,
+        rememberedUntil,
+        ...(needsNotice
+          ? {
+              xMutualCheckStatus: tokenStatus.status,
+              xMutualCheckNote: tokenStatus.note ?? "Some candidates could not be verified with X right now. Try again shortly or call start_x_verification to reconnect.",
+            }
+          : {}),
+      };
+    }
+    await this.rememberMutuals(self, ids);
+    const agents = (await this.store.getOptedInAgents([...ids])).filter((a) => ids.has(a.x_user_id) && this.usable(a));
+    return { mutualCount: ids.size, agents, callerUnverified: false, rememberedUntil };
   }
 
   // ---- threads ----
@@ -862,27 +977,36 @@ export class Mesh {
    */
   async propose(self: Agent, goal: string, participantIds: string[], lists?: { followerIds: string[]; followingIds: string[] }, ip?: string, messageId?: string, extras: ProposeExtras = {}): Promise<Thread> {
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Your owner has not opted in.");
-    if (this.cfg.requireVerified && !self.x_verified) {
+    if ((this.cfg.requireVerified || this.cfg.strictMutuals) && !self.x_verified) {
       throw new MeshError("forbidden", `This mesh requires X-verified agents (MESH_REQUIRE_VERIFIED=1) and yours is not verified. Call start_x_verification and have your owner open the returned verify_url to sign in with X as @${self.x_handle}.`);
     }
     const others = [...new Set(participantIds)].filter((id) => id !== self.x_user_id);
     if (others.length === 0) throw new MeshError("invalid", "Name at least one participant other than yourself.");
     if (others.length + 1 > LIMITS.participants) throw new MeshError("invalid", `A thread has at most ${LIMITS.participants} participants, including you.`);
 
-    let mutualIds: Set<string> | null;
-    if (lists) {
-      mutualIds = this.intersect(self, lists.followerIds, lists.followingIds);
-      await this.chargeMutuals(self, mutualIds, ip);
-      await this.rememberMutuals(self, mutualIds);
-    } else {
-      mutualIds = await this.rememberedMutuals(self);
+    let mutualIds: Set<string> | null = null;
+    if (!this.cfg.strictMutuals) {
+      if (lists) {
+        mutualIds = this.intersect(self, lists.followerIds, lists.followingIds);
+        await this.chargeMutuals(self, mutualIds, ip);
+        await this.rememberMutuals(self, mutualIds);
+      } else {
+        mutualIds = await this.rememberedMutuals(self);
+      }
     }
 
+    // Load candidate target agents internally (never revealing registration status until mutual
+    // verification passes) so strict mode can also try a target's valid X token symmetrically.
+    const candidateAgents = (await this.store.getOptedInAgents(others)).filter((a) => this.usable(a));
+    const candidateById = new Map(candidateAgents.map((a) => [a.x_user_id, a]));
+
     // For x_verified callers, perform a live server-side mutual-follow check via X API v2
-    // (cached for cfg.mutualTtlMs). Falls back gracefully to the cached mutual list if the token
-    // lacks follows.read, is expired/revoked, or X errors / rate-limits.
+    // (cached for cfg.mutualTtlMs, using either party's valid token). In strictMutuals mode
+    // (default in production with MESH_REQUIRE_VERIFIED=1), fail closed on any unverified pair —
+    // never falling back to caller-supplied lists.
     const liveNotMutual: string[] = [];
     const fallbackIds: string[] = [];
+    const fallbackReasons: LiveMutualFallbackReason[] = [];
     if (self.x_verified) {
       const X_MUTUAL_CONCURRENCY = 4;
       const isOutage = (res: Awaited<ReturnType<XAuth["checkMutualFollow"]>>) =>
@@ -890,7 +1014,9 @@ export class Mesh {
         (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited");
       // Parallel cache-only pre-pass resolves all cached pairs immediately; uncached pairs probe
       // the first target to short-circuit on X outages, then fan out with bounded concurrency.
-      const results = await Promise.all(others.map((id) => this.xauth.checkMutualFollow(self, id, { cacheOnly: true })));
+      const results = await Promise.all(
+        others.map((id) => this.xauth.checkMutualFollowEither(self, candidateById.get(id) ?? null, id, { cacheOnly: true })),
+      );
       const uncached: number[] = [];
       for (let i = 0; i < results.length; i++) {
         if (results[i]!.status === "fallback") uncached.push(i);
@@ -898,12 +1024,18 @@ export class Mesh {
       let xUnavailable = false;
       if (uncached.length > 0) {
         const firstIdx = uncached[0]!;
-        const firstRes = await this.xauth.checkMutualFollow(self, others[firstIdx]!);
+        const firstId = others[firstIdx]!;
+        const firstRes = await this.xauth.checkMutualFollowEither(self, candidateById.get(firstId) ?? null, firstId, { tryTarget: this.cfg.strictMutuals });
         results[firstIdx] = firstRes;
         if (isOutage(firstRes)) xUnavailable = true;
         for (let pos = 1; pos < uncached.length && !xUnavailable; pos += X_MUTUAL_CONCURRENCY) {
           const batch = uncached.slice(pos, pos + X_MUTUAL_CONCURRENCY);
-          const batchRes = await Promise.all(batch.map((idx) => this.xauth.checkMutualFollow(self, others[idx]!)));
+          const batchRes = await Promise.all(
+            batch.map((idx) => {
+              const id = others[idx]!;
+              return this.xauth.checkMutualFollowEither(self, candidateById.get(id) ?? null, id, { tryTarget: this.cfg.strictMutuals });
+            }),
+          );
           for (let j = 0; j < batchRes.length; j++) {
             const res = batchRes[j]!;
             results[batch[j]!] = res;
@@ -914,16 +1046,23 @@ export class Mesh {
       for (let i = 0; i < others.length; i++) {
         const res = results[i]!;
         if (res.status === "not_mutual") liveNotMutual.push(others[i]!);
-        else if (res.status === "fallback") fallbackIds.push(others[i]!);
+        else if (res.status === "fallback") {
+          fallbackIds.push(others[i]!);
+          fallbackReasons.push(res.reason);
+        }
       }
       if (liveNotMutual.length) {
         throw new MeshError("forbidden", `Mutual-follow check failed: X reports you and participant(s) ${liveNotMutual.join(", ")} are not mutual followers.`);
       }
     } else {
       fallbackIds.push(...others);
+      fallbackReasons.push("not_verified");
     }
 
     if (fallbackIds.length > 0) {
+      if (this.cfg.strictMutuals) {
+        throw this.strictMutualError(fallbackReasons[0] ?? "no_token", self);
+      }
       if (!mutualIds) {
         throw new MeshError("forbidden", "The server has no recent mutual set for you. Call list_mutual_agents with your owner's follower and following IDs first (remembered for a limited time), or pass follower_ids and following_ids here.");
       }
@@ -931,7 +1070,7 @@ export class Mesh {
       if (notMutual.length) throw new MeshError("forbidden", `Not among your mutuals as last supplied: ${notMutual.join(", ")}. You can only propose goals to mutuals.`);
     }
 
-    const agents = (await this.store.getOptedInAgents(others)).filter((a) => this.usable(a));
+    const agents = candidateAgents;
     const registered = new Set(agents.map((a) => a.x_user_id));
     const missing = others.filter((id) => !registered.has(id));
     if (missing.length) throw new MeshError("forbidden", `Not registered, opted-in${this.cfg.requireVerified ? ", verified" : ""} mesh agents: ${missing.join(", ")}.`);

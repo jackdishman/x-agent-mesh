@@ -423,18 +423,21 @@ describe("PostgresStore (via in-process PGlite)", () => {
     await s.deleteVerifyTicketsForAgent(aid3);
     expect(await s.getVerifyTicket("th-3")).toBeNull();
 
-    // OAuth states: evicts unbound before bound
+    // OAuth states: separate anonymous cap never evicts bound ticketed states
     const bound = { state_hash: "s-bound", verifier: "v1", cookie_hash: "c1", ticket_hash: "tk", agent_id: aid1, x_user_id: "1", expires_at: "2026-11-16T01:00:00.000Z", created_at: "2026-11-16T00:00:00.000Z" };
-    const unbound = { state_hash: "s-unbound", verifier: "v2", cookie_hash: "c2", ticket_hash: null, agent_id: null, x_user_id: null, expires_at: "2026-11-16T01:00:00.000Z", created_at: "2026-11-16T00:01:00.000Z" };
+    const unbound1 = { state_hash: "s-unbound-1", verifier: "v2", cookie_hash: "c2", ticket_hash: null, agent_id: null, x_user_id: null, expires_at: "2026-11-16T01:00:00.000Z", created_at: "2026-11-16T00:01:00.000Z" };
+    const unbound2 = { state_hash: "s-unbound-2", verifier: "v2b", cookie_hash: "c2b", ticket_hash: null, agent_id: null, x_user_id: null, expires_at: "2026-11-16T01:00:00.000Z", created_at: "2026-11-16T00:01:30.000Z" };
     const fresh = { state_hash: "s-fresh", verifier: "v3", cookie_hash: "c3", ticket_hash: "tk3", agent_id: aid2, x_user_id: "2", expires_at: "2026-11-16T02:00:00.000Z", created_at: "2026-11-16T00:02:00.000Z" };
-    await s.putOAuthState(bound, { maxPending: 2 });
-    await s.putOAuthState(unbound, { maxPending: 2 });
-    await s.putOAuthState(fresh, { maxPending: 2 });
-    expect(await s.getOAuthState("s-unbound")).toBeNull(); // unbound evicted first
-    expect(await s.getOAuthState("s-bound")).toEqual(bound);
+    await s.putOAuthState(bound, { maxPending: 2, maxAnonPending: 1 });
+    await s.putOAuthState(unbound1, { maxPending: 2, maxAnonPending: 1 });
+    await s.putOAuthState(unbound2, { maxPending: 2, maxAnonPending: 1 });
+    await s.putOAuthState(fresh, { maxPending: 2, maxAnonPending: 1 });
+    expect(await s.getOAuthState("s-unbound-1")).toBeNull(); // oldest anon evicted by anon cap
+    expect(await s.getOAuthState("s-unbound-2")).toEqual(unbound2);
+    expect(await s.getOAuthState("s-bound")).toEqual(bound); // bound untouched by anon flood
     expect(await s.deleteOAuthState("s-bound")).toBe(true);
     expect(await s.deleteOAuthState("s-bound")).toBe(false);
-    expect(await s.pruneOAuthStates("2026-11-16T03:00:00.000Z")).toBe(1);
+    expect(await s.pruneOAuthStates("2026-11-16T03:00:00.000Z")).toBe(2);
 
     // Mutual cache: respects maxSets and maxIdsTotal
     const mc1 = { x_user_id: "1", agent_id: aid1, ids: ["10", "11", "12"], updated_at: "2026-11-16T00:00:00.000Z", expires_at: "2026-11-17T00:00:00.000Z" };

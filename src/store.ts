@@ -270,7 +270,7 @@ export interface Store extends RateStore {
   getVerifyTicket(ticketHash: string): Promise<VerifyTicket | null>;
   deleteVerifyTicket(ticketHash: string): Promise<void>;
   deleteVerifyTicketsForAgent(agentId: string): Promise<void>;
-  putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }): Promise<void>;
+  putOAuthState(state: OAuthState, opts?: { maxPending?: number; maxAnonPending?: number; maxPerTicket?: number; nowIso?: string }): Promise<void>;
   getOAuthState(stateHash: string): Promise<OAuthState | null>;
   deleteOAuthState(stateHash: string): Promise<boolean>;
   putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }): Promise<void>;
@@ -607,21 +607,48 @@ export class MemoryStore implements Store {
     return n;
   }
 
-  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
-    const max = opts?.maxPending ?? 2_000;
-    if (this.oauthStates.size >= max) {
-      if (opts?.nowIso) {
-        for (const [h, p] of this.oauthStates) if (p.expires_at <= opts.nowIso) this.oauthStates.delete(h);
+  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; maxAnonPending?: number; maxPerTicket?: number; nowIso?: string }) {
+    const maxTicketed = opts?.maxPending ?? 2_000;
+    const maxAnon = opts?.maxAnonPending ?? 50;
+    const maxPerTicket = opts?.maxPerTicket ?? 5;
+    this.oauthStates.delete(state.state_hash);
+    if (opts?.nowIso) {
+      for (const [h, p] of this.oauthStates) {
+        if (p.expires_at <= opts.nowIso) this.oauthStates.delete(h);
       }
-      if (this.oauthStates.size >= max) {
-        let victim = this.oauthStates.keys().next().value as string | undefined;
-        for (const [h, p] of this.oauthStates) {
-          if (!p.ticket_hash) {
-            victim = h;
-            break;
-          }
+    }
+    if (state.ticket_hash === null) {
+      // Anonymous ("whoami") sign-ins have their own small cap and NEVER evict ticketed verification flows.
+      const anonKeys: string[] = [];
+      for (const [h, p] of this.oauthStates) {
+        if (p.ticket_hash === null) anonKeys.push(h);
+      }
+      while (anonKeys.length >= maxAnon) {
+        const victim = anonKeys.shift();
+        if (!victim) break;
+        this.oauthStates.delete(victim);
+      }
+    } else {
+      // Limit pending states per ticket so one ticket cannot flood the ticketed pool.
+      const sameTicket: string[] = [];
+      const ticketedKeys: string[] = [];
+      for (const [h, p] of this.oauthStates) {
+        if (p.ticket_hash !== null) {
+          ticketedKeys.push(h);
+          if (p.ticket_hash === state.ticket_hash) sameTicket.push(h);
         }
-        if (victim) this.oauthStates.delete(victim);
+      }
+      while (sameTicket.length >= maxPerTicket) {
+        const victim = sameTicket.shift();
+        if (!victim) break;
+        this.oauthStates.delete(victim);
+        const idx = ticketedKeys.indexOf(victim);
+        if (idx >= 0) ticketedKeys.splice(idx, 1);
+      }
+      while (ticketedKeys.length >= maxTicketed) {
+        const victim = ticketedKeys.shift();
+        if (!victim) break;
+        this.oauthStates.delete(victim);
       }
     }
     this.oauthStates.set(state.state_hash, clone(state));

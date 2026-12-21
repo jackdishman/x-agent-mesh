@@ -35,6 +35,19 @@ export interface MeshConfig {
   allowedOrigins: string[] | "*";
   /** MESH_REQUIRE_VERIFIED=1: unverified agents are invisible to list_mutual_agents and cannot propose. */
   requireVerified: boolean;
+  /**
+   * MESH_STRICT_MUTUALS: when true (default whenever MESH_REQUIRE_VERIFIED=1), mutual verification
+   * is strictly server-authoritative via X API v2 (using either party's valid token or a fresh
+   * server-verified cache entry). Caller-supplied follower/following lists are treated only as
+   * candidates and never reveal unverified agents or permit propose_goal fallback.
+   */
+  strictMutuals: boolean;
+  /**
+   * MESH_ALLOW_ANON_X_LOGIN: whether ticketless GET /auth/x/login ("whoami" mode) is enabled.
+   * Defaults to false when MESH_REQUIRE_VERIFIED=1 (production) so anonymous sign-ins cannot
+   * compete with verified agent flows.
+   */
+  allowAnonymousXLogin: boolean;
   /** Per-agent limit on MCP tool calls and A2A JSON-RPC calls. */
   agentRate: BucketConfig;
   /** Per-IP limit on register_agent and on requests with a missing/unknown key. */
@@ -256,10 +269,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
   const pruneIntervalMs = Math.floor(nonNegNum(env, "MESH_PRUNE_INTERVAL_MIN", 60) * 60_000);
   const inviteRetentionMs = Math.floor(nonNegNum(env, "MESH_PRUNE_INVITE_RETENTION_DAYS", 7) * 86_400_000);
   const closedThreadRetentionMs = Math.floor(nonNegNum(env, "MESH_PRUNE_CLOSED_THREAD_DAYS", 90) * 86_400_000);
+  const requireVerified = env.MESH_REQUIRE_VERIFIED === "1";
+  const strictMutuals = env.MESH_STRICT_MUTUALS === "1" || (env.MESH_STRICT_MUTUALS !== "0" && requireVerified);
+  const allowAnonymousXLogin = env.MESH_ALLOW_ANON_X_LOGIN === "1" || (env.MESH_ALLOW_ANON_X_LOGIN !== "0" && !requireVerified);
   return {
     publicUrl,
     allowedOrigins: allowedOrigins(env, publicUrl),
-    requireVerified: env.MESH_REQUIRE_VERIFIED === "1",
+    requireVerified,
+    strictMutuals,
+    allowAnonymousXLogin,
     agentRate: {
       capacity: num(env, "MESH_RATE_BURST", 20),
       refillPerSec: num(env, "MESH_RATE_PER_MIN", 60) / 60,
@@ -316,6 +334,8 @@ export function testConfig(over: Partial<MeshConfig> = {}): MeshConfig {
     publicUrl: "https://mesh.test",
     allowedOrigins: ["https://mesh.test"],
     requireVerified: false,
+    strictMutuals: false,
+    allowAnonymousXLogin: true,
     agentRate: { capacity: 1000, refillPerSec: 1000 },
     ipRate: { capacity: 1000, refillPerSec: 1000 },
     httpRate: { capacity: 100_000, refillPerSec: 100_000 },
