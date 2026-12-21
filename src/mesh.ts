@@ -1379,6 +1379,11 @@ export class Mesh {
   /**
    * Threads that currently need the caller's attention. Read-only unless markSeen is true, in
    * which case each returned thread's per-agent seen watermark moves to its latest message.
+   *
+   * `latest_*` / `untrusted_preview` describe the thread's newest message, whoever wrote it.
+   * `latest_peer_*` / `untrusted_peer_preview` describe the newest unseen message from another
+   * participant (null when there is none), so watchers see the peer message even if the caller
+   * has replied since.
    */
   async inbox(
     self: Agent,
@@ -1428,7 +1433,13 @@ export class Mesh {
 
       if (t.status === "proposed" && !t.accepted_by.includes(me)) reasons.push("proposal_waiting_on_me");
 
-      const newPeer = msgs.some((m) => m.from_x_user_id !== me && m.kind !== "proposal" && Date.parse(m.created_at) > watermark);
+      // The newest unseen peer message (same predicate as new_peer_message). Surfaced separately so a
+      // newer reply of the caller's own never hides the peer message that needs attention.
+      let latestPeer: StoredMessage | undefined;
+      for (const m of msgs) {
+        if (m.from_x_user_id !== me && m.kind !== "proposal" && Date.parse(m.created_at) > watermark) latestPeer = m;
+      }
+      const newPeer = latestPeer !== undefined;
       if (newPeer) reasons.push("new_peer_message");
 
       if (t.status === "input_required") reasons.push("needs_human");
@@ -1464,6 +1475,12 @@ export class Mesh {
           latest_from_x_user_id: latest?.from_x_user_id ?? null,
           latest_at: latestAt,
           untrusted_preview: clean(preview, LIMITS.inboxPreview),
+          // Newest unseen peer message, or null when no peer message is new (also after mark_seen).
+          latest_peer_message_id: latestPeer?.id ?? null,
+          latest_peer_kind: latestPeer?.kind ?? null,
+          latest_peer_from_x_user_id: latestPeer?.from_x_user_id ?? null,
+          latest_peer_at: latestPeer?.created_at ?? null,
+          untrusted_peer_preview: latestPeer ? clean(messageContent(latestPeer).text, LIMITS.inboxPreview) : null,
           needs_human: t.status === "input_required",
           scope_version: scopeVersionOf(t),
           ...(messagesTruncated ? { messages_truncated: true } : {}),
